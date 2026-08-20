@@ -1,0 +1,15 @@
+# Per-machine editor and tool settings
+.claude/
+
+# Build and test output
+*.log
+
+# Go coverage output
+*.out
+coverage.html
+
+# MacOS Junk
+.DS_Store
+
+# Editor Junk
+.*.swp

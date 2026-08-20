@@ -1,0 +1,423 @@
+# datetime
+
+A Go library for managing dates, times and time ranges in which any
+or all components may be unknown.  Supports parsing, comparing,
+converting, and merging and narrowing of fields.
+Emits canonical string and JSON forms which reparse losslessly.
+
+| value | means |
+|---|---|
+| `2026-08-28T14:00:00.0 America/Denver` | A specific instant; every component known |
+| `2026-08-28T14:00 America/Denver` | Some moment during that minute — second and nanosecond unknown |
+| `2026-10` | October 2026, day unknown |
+| `XXXX-08-28` | The 28th of August, year unknown |
+| `2026-XX-28` | The 28th of some month in 2026 |
+| `T14:00` | The minute 14:00, on an unknown day, in an unknown zone |
+| `T14` | Some moment during the 2PM hour, likewise |
+| `TBD` | Nothing known |
+| `August TBD, 2026 \| 1:XX PM US/Eastern` | Some day in August 2026 in the US/Eastern timezone, at some minute during the 1PM hour |
+
+The components are independent rather than a precision ladder, so a value can
+carry a month and a time of day with no day in between: `August TBD, 2026 |
+2:00PM - 3:30PM EST` is a settled time on an undecided day.
+
+## The problem
+
+`time.Time` is an instant, but things like bare dates and explicit
+ranges denote periods, and are not representable by the standard
+time library.
+
+Store `2026-08-28` as midnight UTC, read it back in `America/Denver`,
+and it is the 27th. If that date decides which month a commission
+is earned in, or which quarter revenue lands in, the answer is now
+wrong and nothing errored. The usual patches move the failure rather
+than remove it: normalize to UTC, store the zone name and re-resolve,
+pick noon instead of midnight.
+
+The same loss runs the other way, at the point data arrives.
+Scheduling data is full of values like `October TBD, 2026 | 2:00PM - 3:30PM EST`,
+where the time of day is settled and the day of the
+month is not.
+
+This package solves the problem by storing what is known, and
+refusing questions it cannot answer from that. In general the library
+provides the minimal API necessary to implement the mechanics, while
+policy is left to the caller.
+
+```go
+// One value in the form String emits, one as a person wrote it.
+a, err := datetime.Parse("2026-10-15T09:00 America/Denver")
+b, err := datetime.Parse("October TBD, 2026 America/New_York")
+
+b.Month()   // time.October, true
+b.Day()     // 0, false — unknown, not defaulted to the 1st
+```
+
+The day of `b` stays unknown until something sets it, and that does not stop it
+being used. Values order against each other based on whatever each one knows:
+
+```go
+events := []datetime.DateTime{a, b}
+slices.SortStableFunc(events, datetime.DateTime.Compare)
+// b first: the earliest October could mean is the 1st, which precedes the 15th.
+```
+
+A time range parses the same way, through `ParseRange`:
+
+```go
+r, err := datetime.ParseRange("October TBD, 2026 | 2:00PM - 3:30PM America/New_York")
+
+r.Start()   // 2026-10T14:00 America/New_York
+r.End()     // 2026-10T15:30 America/New_York
+```
+
+Ranges have no `Compare` of their own, because which end orders a span is a
+policy question: by start, by end, by duration. Order them by whichever end you
+mean. Overlap is no obstacle, and neither is the wall clock disagreeing with the
+timeline:
+
+```go
+syd, err := datetime.ParseRange("2026-10-15T09:00-17:00 Australia/Sydney")
+den, err := datetime.ParseRange("2026-10-14T20:00-01:00 America/Denver")
+
+spans := []datetime.Range{den, syd}
+slices.SortStableFunc(spans, func(x, y datetime.Range) int {
+    return x.Start().Compare(y.Start())
+})
+// syd sorts first, despite showing the later date. As UTC periods they
+// interleave, each holding ground the other does not:
+//
+//   syd  2026-10-14T22:00Z ●────────────────────────● 2026-10-15T06:00Z
+//   den              2026-10-15T02:00Z ●───────────────● 2026-10-15T07:00Z
+```
+
+## Rationale
+
+A value carries eight components in any combination: year, month, day, hour,
+minute, second, nanosecond, zone. A month with no year is a value, as is a day
+with no time, a time with no date, or a month with a time of day but no day.
+
+Keeping a value partly unknown is only useful if it survives what you do with dates.
+Three operations are where it usually gets lost.
+
+**Moving a bare date to another zone.** A booking date recorded in
+`Australia/Sydney` has to be expressed in the finance team's zone to decide which
+period it falls in. A date denotes a whole day, so there is no automatic answer:
+which moment of that day stands for it is a business rule. The usual implicit
+choice is midnight, which shifts the day backwards across most of the world.
+
+```go
+// A booking date means 09:00 in the seller's zone. The finance team's zone
+// decides which commission period it counts toward.
+booked, _ := datetime.Parse("2026-06-01 Australia/Sydney")
+denver, _ := datetime.LoadZone("America/Denver")
+
+bookedAt, err := booked.InAt(denver, datetime.TimeOfDay{Hour: 9})
+
+bookedAt.String()   // "2026-05-31 America/Denver": the May period, not June
+bookedAt.Hour()     // 0, false: the anchor decided which day, and is not kept
+bookedAt.Fields()   // year, month, day, zone — exactly what booked carried
+```
+
+`In` converts a value that carries a time of day. `InAt` refuses to convert one
+that does not until you supply the moment, so the rule is written down once
+instead of being implied by whichever hour a previous conversion left behind. Get
+it wrong on an invoice and a commission is paid in the wrong month.
+
+**Ordering values that are not instants.** A list holding
+`2026-08-28T14:00 America/Denver`, a month with no day, and a value with no zone
+at all still has to render in some order; sorting is not optional because a third
+of the rows are vague. `Compare` places what can be placed, chronologically in UTC
+by the earliest instant each value could denote, and sorts the rest ahead of them
+by what they know. It invents a position for nothing.
+
+**Storing it and getting it back unchanged.** A wire format that holds only
+instants forces a guess at write time. Here absence means unknown on the wire as
+in memory, nothing is normalized to UTC, and no zone is rewritten, so the round
+trip has nothing to lose. The text form reads back to a value equal in every field.
+
+## Mechanism, never policy
+
+Where an answer needs a business decision, the library refuses and names what is
+missing rather than guessing:
+
+```go
+d, _ := datetime.Parse("2026-08-28")
+_, err := d.Instant()
+// datetime: no instant: hour, minute, second, nanosecond, zone unknown
+```
+
+A bare date has no instant. Which moment of that day you mean, and in which zone,
+is your decision; you make it explicitly and the library does the arithmetic.
+
+## Install
+
+```
+go get github.com/tadhunt/datetime
+```
+
+No dependencies. The parser is generated at build time from `grammar.peg`, but the
+generated source is committed, so building this package needs nothing but Go.
+
+## Building values
+
+A zone is always named and always supplied. `Zone` wraps a `*time.Location`
+together with the name it was loaded under, because that name is the value's
+identity: it is what gets compared, stored and serialized, and a `*time.Location`
+cannot supply it. `time.FixedZone` has no IANA name at all, and `loc.String()`
+will hand back `"Local"`, which means whichever zone the machine is in and gives
+different answers on a laptop and on a server. `LoadZone` rejects `"Local"` for
+that reason.
+
+So nothing here infers a zone, including from a `time.Time`:
+
+```go
+den, err := datetime.LoadZone("America/Denver")
+
+d, err := datetime.Day(2026, time.August, 28, den)          // a date
+d, err := datetime.YearMonth(2026, time.October, den)       // a month
+d, err := datetime.Wall(2026, time.August, 28, 14, 0, 0, 0, den)
+d := datetime.FromInstant(time.Now(), den)                  // that moment, read in Denver
+d := datetime.Unknown()                                     // nothing known
+```
+
+`FromInstant` is the one bridge from `time.Time`. It converts rather than
+relabels: a `time.Time` is an absolute instant and its own `Location` is only a
+lens, so the zone it arrives in is irrelevant and the components come out as
+Denver would show them. Every component is set, including the zone you named.
+
+It is not reversible through a daylight-saving fold. When Denver clocks fall back,
+01:30 happens twice; civil fields cannot distinguish the two, and `Instant`
+returns the earlier. Keep the original `time.Time` if you need the exact moment
+back.
+
+`New` is the general case, taking whichever components you have. A nil field means
+unknown. The fields are pointers because zero is a legal year, hour, minute, second
+and nanosecond, so the default zero value can't stand for absence. `Ptr` exists
+because Go has no address-of for a literal.
+
+```go
+d, err := datetime.New(datetime.Parts{
+    Year: datetime.Ptr(2026), Month: datetime.Ptr(10), Zone: den,
+})   // October 2026, day unknown
+```
+
+`Parts()` is the inverse, so `New(d.Parts())` returns the value it was given.
+
+Impossible values are refused. February 30 is rejected whatever the year;
+February 29 with *no* year is accepted, because it cannot be disproved.
+
+## Where this differs from `time.Date`
+
+`time.Date` normalizes where this package refuses, in two places.
+
+**Fields outside their range roll over.** Its documentation gives October 32 as
+November 1, so `time.Date(2025, time.February, 30, …)` is 2 March and the 2024
+call is 1 March, neither returning an error. A bad field from upstream becomes a
+real, plausible date, and which one depends on whether the year is a leap year.
+
+Normalizing is also undefined once a component can be unknown: `February 29` with
+no year is March 1 if you assume a common year and itself if you assume a leap
+year, and nothing in the value says which. `time.Date` never faces that, because
+a `time.Time` always knows its year. So the rule here is to reject what is
+impossible *given what is known*.
+
+**A wall clock the clocks skip moves backwards.** On a spring-forward day
+`time.Date` maps 02:30 to 01:30, which is also what it returns for an input of
+01:30 — two distinct wall times collapsed onto one instant, with no way back.
+`Wall` and `Parse` reject the gap instead, and `Instant` resolves a repeated wall
+time to the earlier of the two rather than choosing arbitrarily.
+
+Both are written up in `DESIGN-NOTES.md`.
+
+## Reading them
+
+Every accessor reports whether the component is known:
+
+```go
+if day, ok := d.Day(); ok { ... }
+d.Has(datetime.FieldsDate)          // year, month and day all known?
+d.Missing(datetime.FieldsAll)       // what is not known
+```
+
+`Only` narrows and `With` merges:
+
+```go
+date := d.Only(datetime.FieldsDate | datetime.FieldZone)  // drop the clock
+whole, err := date.With(clock)                            // errors on a conflict
+```
+
+## Parsing
+
+`grammar.peg` at the repository root is the normative definition of the accepted
+text, and the parser is generated from it, so there is no second hand-written
+description to drift. It is a PEG, so ordered choice makes it unambiguous by
+construction, and a port to another language needs that file and nothing else.
+
+```go
+d,  err := datetime.Parse(s, opts...)            // one time; errors on a range
+r,  err := datetime.ParseRange(s, opts...)       // one or two
+d,  err := datetime.ParseIn(s, zone, opts...)    // supply a zone the text lacks
+r,  err := datetime.ParseRangeIn(s, zone, opts...)
+```
+
+`Parse` and `ParseRange` accept the same text; they differ in what they promise to
+return. `Parse` refuses a range rather than dropping its end. If you expected one
+value and the data holds a span, that should be an error rather than a truncation.
+`ParseRange` handles either, with `End().IsZero()` reporting that the text held a
+single time.
+
+Options exist where the text is ambiguous and the library will not choose for you:
+
+| option | question it answers | default |
+|---|---|---|
+| `WithDateOrder` | is `10/3/2024` October 3rd or 10 March? | **none** — slash dates are a parse error without it |
+| `WithZoneParser` | how do *your* zone tokens resolve? | `LoadZonePrefix`, IANA names only |
+| `WithMeridiem` | `11 - 1 PM` — is the 11 AM or PM? | `MeridiemCoerce`, the shorter span |
+| `WithElidedClock` | does `2 PM` mean the whole hour, or 14:00:00.0? | `ElidedClockUnknown`, the whole hour |
+
+Only `WithDateOrder` has no default: the answer differs by country and nothing in
+the string decides it, so the caller must. The rest default to the reading that
+assumes least. The opening example passes none of them.
+
+## The canonical form
+
+`String()` writes a strict subset of the same grammar, and `Parse` reads it back.
+There is one parser, not two:
+
+```
+YYYY-MM-DD THH:MM:SS.fff ZONE
+```
+
+Unknown components are `X`s, one per digit of the slot they replace. A trailing
+unknown is dropped instead, along with everything after it, and an entirely
+unknown segment vanishes:
+
+| value | text |
+|---|---|
+| every component | `2026-08-28T14:30:45.5 America/Denver` |
+| year, month, day | `2026-08-28` |
+| year, month | `2026-08` |
+| month, day | `XXXX-08-28` |
+| year, day | `2026-XX-28` |
+| date and clock | `2026-08-28T14:00` |
+| clock only | `T14:00` |
+| nothing | `TBD` |
+| zone only | `TBD America/Denver` |
+
+The fraction runs to as many digits as it needs, with trailing zeros trimmed and
+never fewer than one digit, so a nanosecond known to be zero stays distinct from
+one nobody has stated:
+
+| value | text |
+|---|---|
+| nanosecond 500000000 | `2026-08-28T14:30:45.5` |
+| nanosecond 0 | `2026-08-28T14:30:45.0` |
+| nanosecond unknown | `2026-08-28T14:30:45` |
+| second unknown, nanosecond 500000000 | `2026-08-28T14:30:XX.5` |
+
+The last row is why the fraction has no `X` spelling of its own: it is always the
+finest component, so leaving it off already says it is unknown. The seconds slot
+above it can still be Xs, and has to be there for the fraction to hang from.
+
+What `String` emits parses back to a value equal in **every field**, including a
+range whose two ends fall on different days.
+
+The slot widths bound what the type can hold: the year slot is four digits, so
+years run 0–9999 and a wider one is refused at construction rather than stored and
+then written in a form that will not read back.
+
+## Zones
+
+The name a zone was loaded under is kept **verbatim**. `US/Mountain` and
+`America/Denver` are the same zone in tzdata but distinct identities here:
+canonicalizing one to the other would rewrite what a caller chose, and the name is
+what gets compared and serialized.
+
+A caller whose data uses its own zone tokens (`HQ`, `WAREHOUSE-2`, a market code,
+an abbreviation IANA has never heard of) supplies a resolver. It also reports
+where the zone ends:
+
+```go
+datetime.WithZoneParser(func(s string) (datetime.Zone, int, error) {
+    if name, n, ok := myTable.lookup(s); ok {
+        z, err := datetime.LoadZone(name)
+        return z, n, err
+    }
+    return datetime.LoadZonePrefix(s)   // the default: IANA names
+})
+```
+
+Without the count, text trailing a value is absorbed into the zone name and
+reported as a bad timezone.
+
+> **Watch out:** `EST`, `MST` and `HST` are real IANA names: fixed offsets that
+> never observe daylight saving. `EST` is not `US/Eastern`, and it resolves with
+> no resolver supplied. If you mean the latter, say so in your table.
+
+## Converting across zones
+
+Two methods, with mutually exclusive preconditions:
+
+```go
+d.In(dest)              // needs a time of day; converts it
+d.InAt(dest, anchor)    // needs a whole date and NO time of day; you supply the moment
+```
+
+The preconditions exclude each other: `In` errors on a value with no time of day,
+and `InAt` errors on one that has it. Passing an anchor for a moment that already
+exists would override it rather than convert it.
+
+`InAt` never leaves the anchor in the result. It uses the anchor to find the
+instant, then returns the components the source had, expressed in the destination.
+A date goes in and a date comes out, on whichever day the anchor decided.
+
+## Ordering
+
+`Compare` is a valid ordering for `slices.SortStableFunc` over values of any
+precision in any zones.
+
+A value is *placeable* if it has both a year and a zone, which is enough to say
+when it happened. Placeable values are ordered by the earliest instant each could
+denote, compared in UTC. Unplaceable ones sort before all of them, and among
+themselves by walking their fields coarsest to finest, a value lacking a field
+sorting before one that has it.
+
+One consequence: the date a value sorts under is not always the date it displays.
+09:00 on 23 April in `Australia/Sydney` sorts under 22 April, because that is when
+it happens in UTC.
+
+## Serialization
+
+JSON is one optional field per component, named for it. **Absence means unknown**,
+uniformly, including the zone:
+
+```json
+{"year":2025,"month":10,"hour":15,"minute":0,"zone":"US/Mountain"}
+```
+
+October 2025 at 15:00 Mountain, day unknown. Nothing is normalized to UTC and no
+zone is rewritten, so there is nothing to lose in the round trip. `UnmarshalJSON`
+also accepts a bare string in the canonical form.
+
+A `Range` is its two ends, with `end` omitted when the span holds a single time.
+Both ends carry their own date, so a span crossing midnight keeps *both* days.
+
+## Excel
+
+`ToExcel` returns a 1900-system serial number, phantom 29 February 1900 and all,
+for values complete enough to have one.
+
+## Further reading
+
+- **`grammar.peg`** — the text format, normatively. Read this to implement it
+  elsewhere.
+- **`DESIGN-NOTES.md`** — why the design is what it is, and which simplifications
+  are wrong. Read it before changing the DST resolver, the zone boundary rule, or
+  the range grammar.
+- **`corpus_test.go`** — every shape the parser accepts, with the canonical form
+  each one yields, and the boundary of what it refuses.
+
+## License
+
+BSD 2-Clause.

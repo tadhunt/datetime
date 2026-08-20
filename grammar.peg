@@ -1,0 +1,344 @@
+// Grammar for github.com/tadhunt/datetime.
+//
+// This file is the normative definition of the text format. It stays at the top
+// level because it is the public specification: a port to another language needs
+// this file and nothing else.
+//
+// internal/parser/parser.go is generated from it by pigeon and must never be
+// edited by hand; run `make generate` after changing anything here. The
+// generated code lives in its own package only because pigeon emits its own
+// Parse and Option, which would collide with this library's.
+//
+// FORMALISM
+//
+// This is a Parsing Expression Grammar. Two properties matter for anyone
+// implementing it in another language:
+//
+//   - Choice is ORDERED. `a / b` tries a first and uses b only if a fails, so
+//     the grammar is unambiguous by construction. There is no "shift/reduce
+//     conflict" question to resolve; the written order is the answer.
+//   - It is SCANNERLESS. Rules match characters, not tokens, so there is no
+//     separate lexer and no token-boundary rules to get wrong. Where a boundary
+//     matters it is written as a predicate: `!` means "not followed by".
+//
+// PEG implementations exist for most languages, and a port of this file should
+// behave identically. Nothing here depends on Go.
+//
+// SHAPE
+//
+// A specification is a date, a time span, or both, followed by an optional zone:
+//
+//     Spec <- DatePart Sep TimeSpan ZoneText
+//           / DatePart ZoneText
+//           / TimeSpan ZoneText
+//
+// Whitespace between elements is insignificant. ZoneText is whatever text
+// remains once the date and time have been consumed; it is passed to the
+// caller's zone resolver untouched, so a zone name containing a space, such as
+// "AZ MST", survives intact. That resolver reports how much of the text the zone
+// occupied, and anything left over is an error; see ZoneText below.
+//
+// UNKNOWN COMPONENTS
+//
+// Any component may be unknown. There are two spellings:
+//
+//   - X, positional and exactly as wide as the digits it replaces: XXXX for a
+//     year, XX for a month, day, hour, minute or second. This is the only
+//     spelling the canonical form uses, and it is trivially machine-readable
+//     because every slot is fixed width and contains either digits or Xs.
+//   - TBD, a word, used by hand-written input. It fills a slot in the free-form
+//     date forms only, never in a canonical value.
+//
+// A bare TBD, standing alone, is a value with nothing known at all. That is the
+// one place the canonical form uses the word, an entirely unknown value having no
+// slots left to write.
+//
+// The canonical form is otherwise free of words, deliberately. A word has to end
+// at a non-letter, and the canonical clock is introduced by the letter T, so a
+// slot holding TBD could not sit beside a clock. Excluding the word is cheaper
+// than carrying the exception, and costs nothing: the free-form date forms, which
+// are where hand-written TBDs occur, keep it.
+//
+// The sub-second fraction is the one component with no unknown spelling, because
+// it is not a slot: it has no fixed width, so there is no run of Xs that stands
+// for it positionally. It needs none. Every other component sits before something
+// else and so can only be elided by dropping the rest of the segment, which is why
+// it needs a marker; the fraction is last, so leaving it off says exactly that it
+// is unknown and nothing more.
+//
+// CANONICAL FORM
+//
+// String() emits a strict subset of this grammar, and Parse accepts it — there
+// is one parser, not two. The canonical form is:
+//
+//     YYYY-MM-DD THH:MM:SS.fff ZONE
+//
+// with any slot replaced by Xs, trailing unknown components omitted, and an
+// entirely unknown date or time segment dropped. T introduces the clock whether
+// or not a date precedes it, and declares that clock to be 24-hour: a meridiem
+// is not part of the canonical form.
+//
+// CLOCK AMBIGUITY
+//
+// A time span must settle whether it is 12- or 24-hour. An hour of 0 or 13-23
+// settles it, as does the T introducer; a meridiem settles it the other way.
+// When every hour is 1-12 and no meridiem appears, the text is ambiguous and is
+// rejected. That check is semantic, not syntactic, and lives in the datetime
+// package along with meridiem inheritance and the midnight roll.
+//
+// DATE ORDER
+//
+// The slash form gives no clue which of its leading fields is the month, so the
+// grammar records both positionally and the caller decides which is which.
+// Without that decision the form is rejected rather than guessed at.
+
+{
+package parser
+}
+
+// ---------------------------------------------------------------------------
+// Specification
+// ---------------------------------------------------------------------------
+
+// Whitespace at either end of the whole specification is insignificant and is
+// consumed here. It cannot be left to ZoneText: the space before a range
+// separator would be taken as the space before a zone, and the separator would
+// then find nothing to match.
+Spec <- _ s:(FullRange / Endpoint) _ EOF {
+    return s, nil
+}
+
+Endpoint <- DateAndTime / DateOnly / TimeOnly
+
+// Two whole specifications joined by a dash.
+//
+// This is the form Range.String writes when the two ends share no date or no
+// zone, as a span crossing midnight does not. No hand-written input contains it;
+// it exists so that everything String emits parses back, which is the contract the
+// canonical form owes and which a range would otherwise break.
+//
+// Each end states its own date and zone, so nothing is inherited between them and
+// nothing rolls across midnight. Neither end may itself be a range.
+//
+// The whitespace around the separator is required, and is written the same way
+// here as in RangeTail: the lookahead that ends a zone and the production that
+// consumes the separator have to agree, or text one of them treats as a range is
+// left for the other to choke on. Without it "2026-08-TBD" reads as a range from
+// 2026-08 to TBD.
+FullRange <- a:Endpoint [ \t]+ RangeSep [ \t]+ b:Endpoint {
+    return newFullRange(a, b), nil
+}
+
+DateAndTime <- d:DatePart _ Sep _ t:TimeSpan z:ZoneText {
+    return newSpec(d, t, z), nil
+}
+
+DateOnly <- d:DatePart z:ZoneText {
+    return newSpec(d, nil, z), nil
+}
+
+TimeOnly <- t:TimeSpan z:ZoneText {
+    return newSpec(nil, t, z), nil
+}
+
+// A date and a time span must be separated. The pipe is the written separator;
+// the canonical form uses T instead, which is matched here as a lookahead and
+// left for TimeSpan to consume, since it also declares the clock 24-hour.
+//
+// Requiring one or the other is deliberate: a date and a time joined only by
+// whitespace, as a tab produces, is rejected rather than guessed at.
+//
+// The lookahead must see a clock and not merely a T, or the T of TBD would
+// satisfy it.
+Sep <- "|" / &ClockIntro
+
+ClockIntro <- "T" [0-9Xx]
+
+// ---------------------------------------------------------------------------
+// Dates
+// ---------------------------------------------------------------------------
+
+DatePart <- ISODate / MonthNameDate / SlashDate / BareTBD
+
+// A bare TBD is a whole value with nothing known. No slot rule reaches it, the
+// ISO year slot taking digits and Xs only, so this is the sole production that
+// gives the standalone word a meaning.
+BareTBD <- TBDWord {
+    return newDate(nil, nil, nil, false), nil
+}
+
+// ISO 8601 at reduced precision, with any slot unknown. Field order is fixed by
+// the format, so WithDateOrder is not consulted.
+ISODate <- y:YearSlot m:("-" v:TwoSlot { return v, nil })? d:("-" v:TwoSlot { return v, nil })? {
+    return newDate(y, m, d, false), nil
+}
+
+// April 11, 2026 — the comma and the spacing around it are optional, which
+// hand-written input requires. Both the day and the year are slots, so either may
+// be unknown, and being free-form both take the word.
+MonthNameDate <- m:MonthName _ d:DaySlot _ ","? _ y:LooseYear {
+    return newDate(y, m, d, false), nil
+}
+
+// 10/3/2024. Which leading field is the month is the caller's decision; the
+// grammar records them positionally. Free-form, so every field takes the word.
+SlashDate <- a:LooseTwo "/" b:LooseTwo "/" y:LooseYear {
+    return newSlashDate(y, a, b), nil
+}
+
+// Spelled out in full, and never running into a following letter. Listing the
+// names rather than looking up a word keeps the grammar self-contained: a port
+// needs no table from the host language.
+MonthName <- ( "January"i / "February"i / "March"i / "April"i / "May"i
+             / "June"i / "July"i / "August"i / "September"i / "October"i
+             / "November"i / "December"i ) ![a-zA-Z] {
+    return monthNumber(c.text), nil
+}
+
+// ---------------------------------------------------------------------------
+// Times
+// ---------------------------------------------------------------------------
+
+// A span is one time or two. The T introducer marks the canonical form, whose
+// clock is 24-hour by definition.
+TimeSpan <- ISOTimeSpan / PlainTimeSpan / TBDSpan
+
+// The !RangeTail guard keeps a span from taking the dash of a FullRange as its
+// own. Without it "2026-08-28T23:00 - 2026-08-29T01:00" reads the 20 of 2026 as a
+// second clock, and an optional group that has matched is never reconsidered.
+ISOTimeSpan <- "T" a:Clock b:(!RangeTail _ RangeSep _ v:Clock { return v, nil })? {
+    return newSpan(a, b, true), nil
+}
+
+PlainTimeSpan <- a:Clock b:(!RangeTail _ RangeSep _ v:Clock { return v, nil })? {
+    return newSpan(a, b, false), nil
+}
+
+// TBD standing in for the whole span: the time of day is undecided.
+TBDSpan <- TBDWord {
+    return newSpan(nil, nil, false), nil
+}
+
+Clock <- h:TwoSlot rest:(":" v:ClockTail { return v, nil })? mer:Meridiem? {
+    return newClock(h, rest, mer), nil
+}
+
+ClockTail <- m:TwoSlot rest:(":" v:SecondsTail { return v, nil })? {
+    return newClockTail(m, rest), nil
+}
+
+SecondsTail <- s:TwoSlot f:("." v:Digits { return v, nil })? {
+    return newSecondsTail(s, f), nil
+}
+
+// AM and PM must stand alone. Without the predicate, "America/Denver" following
+// a time matches AM and leaves "erica/Denver" as the zone.
+Meridiem <- _ m:("AM"i / "PM"i) ![a-zA-Z] {
+    return meridiemOf(m), nil
+}
+
+RangeSep <- "-" / "–" / "—"
+
+// ---------------------------------------------------------------------------
+// Component slots
+//
+// A slot is a fixed number of digits or the same number of Xs. Fixed widths are
+// what make the canonical form readable without a lexer.
+//
+// The Loose slots additionally take the word TBD. They are used by the free-form
+// date forms, which is where hand-written TBDs occur; the ISO date and the clock
+// use the strict slots, so no canonical value contains a word.
+// ---------------------------------------------------------------------------
+
+YearSlot <- Year4 / XXXX
+TwoSlot  <- Two / XX
+
+LooseYear <- Year4 / XXXX / TBDSlot
+LooseTwo  <- Two / XX / TBDSlot
+DaySlot   <- Two / OneDigit / XX / TBDSlot
+
+Year4 <- [0-9][0-9][0-9][0-9] { return numberOf(c.text) }
+Two   <- [0-9][0-9]?          { return numberOf(c.text) }
+OneDigit <- [0-9]             { return numberOf(c.text) }
+
+XXXX <- "X"i "X"i "X"i "X"i { return nil, nil }
+XX   <- "X"i "X"i           { return nil, nil }
+
+// TBD standing in for a slot. It must not run into a following letter.
+TBDSlot <- TBDWord { return nil, nil }
+TBDWord <- "TBD"i ![a-zA-Z]
+
+Digits <- [0-9]+ { return string(c.text), nil }
+
+Word <- [a-zA-Z]+ { return string(c.text), nil }
+
+// ---------------------------------------------------------------------------
+// Zone and whitespace
+// ---------------------------------------------------------------------------
+
+// Whatever remains after the date and time, trimmed. It is never tokenized, so a
+// zone name containing a space arrives whole.
+//
+// This is the grammar's one interface point with the host. Zone names come from
+// the caller at run time, so no production can spell them and the grammar cannot
+// decide where a zone ends. It therefore hands the remainder over and requires
+// that the host's resolver report how much of it the zone occupied; text the
+// resolver does not consume is an error against that text. A port needs a
+// resolver with the same contract, and gets the same guarantee: a value cannot
+// end in unexplained text that a zone lookup silently absorbs.
+//
+// Hence the two whitespace rules, which differ on purpose. A separator between
+// elements is a literal space or tab, written [ \t] throughout this file, so that
+// finding the structure needs no Unicode tables. The end of a zone belongs to the
+// resolver, and the default one ends it at any character the host calls a space.
+// A no-break space therefore ends a zone but does not separate a date from a time.
+//
+// Two constraints keep it from swallowing malformed input. It must be separated
+// by whitespace, and it must not itself be a time span — otherwise a date and a
+// time joined by only a tab would parse as a date whose zone is "2:00PM-3:30PM
+// EST", and the reader would be told their timezone is bad when their separator
+// is missing.
+//
+// The second test is !TimeSpan rather than a check for a leading digit, because
+// a time span may begin XX:30 or TBD.
+// Blank is the ordered fallback, so a value may end in whitespace with no zone
+// at all.
+//
+// The third constraint is RangeTail, which stops the zone before the dash that
+// joins two whole endpoints. It is tested twice: at the head, so that an endpoint
+// with no zone does not take the dash as one, and inside Rest, so that an endpoint
+// with a zone stops after it.
+ZoneText <- ZoneTail / Blank
+
+ZoneTail <- !RangeTail [ \t]+ !TimeSpan t:Rest {
+    return t, nil
+}
+
+Rest <- ( !RangeTail . )+ {
+    return trimmed(c.text), nil
+}
+
+// The dash of a FullRange, which is one only when a whole endpoint follows it.
+//
+// Requiring whitespace on both sides leaves the hyphens inside a zone name alone,
+// "AZ-MST" among them, and leaves the compact time span alone, since String writes
+// that one with no space around its dash.
+//
+// What may follow is listed rather than written as Endpoint, and the omission is
+// the point: a bare clock is absent. "2:00PM - 3:30PM" is one span with a shared
+// date and zone, not two endpoints, and testing for a whole Endpoint would match
+// the second half and take it apart. Every form listed here is one no second clock
+// can begin with — a four-digit year, a month name, a slash date, the word TBD, or
+// the T that introduces a canonical clock — so the two readings cannot collide.
+RangeTail <- [ \t]+ RangeSep [ \t]+ ( ISODate / MonthNameDate / SlashDate / TBDWord / ClockIntro )
+
+// The ordered fallback when there is no zone. It matches nothing at all rather
+// than the whitespace before it, which may belong to a range separator; Spec
+// consumes any that is genuinely trailing.
+Blank <- "" {
+    return "", nil
+}
+
+_ <- [ \t]*
+
+EOF <- !.

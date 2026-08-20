@@ -1,0 +1,263 @@
+package datetime
+
+import (
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestStringCanonicalForms(t *testing.T) {
+	den := mustZone(t, "America/Denver")
+
+	tests := []struct {
+		name  string
+		parts Parts
+		want  string
+	}{
+		{"full date", Parts{Year: ptr(2026), Month: ptr(8), Day: ptr(28)}, "2026-08-28"},
+		{"year and month", Parts{Year: ptr(2026), Month: ptr(8)}, "2026-08"},
+		{"year only", Parts{Year: ptr(2026)}, "2026"},
+		{"month gap", Parts{Year: ptr(2026), Day: ptr(28)}, "2026-XX-28"},
+		{"no year", Parts{Month: ptr(8), Day: ptr(28)}, "XXXX-08-28"},
+		{"day only", Parts{Day: ptr(28)}, "XXXX-XX-28"},
+		{"month only", Parts{Month: ptr(8)}, "XXXX-08"},
+
+		{"date and clock", Parts{
+			Year: ptr(2026), Month: ptr(8), Day: ptr(28), Hour: ptr(14), Minute: ptr(0),
+		}, "2026-08-28T14:00"},
+		{"clock only", Parts{Hour: ptr(14), Minute: ptr(0)}, "T14:00"},
+		{"hour only", Parts{Hour: ptr(14)}, "T14"},
+		{"minute gap", Parts{Hour: ptr(14), Second: ptr(45)}, "T14:XX:45"},
+		{"seconds", Parts{Hour: ptr(14), Minute: ptr(30), Second: ptr(45)}, "T14:30:45"},
+		{"nanoseconds", Parts{
+			Hour: ptr(14), Minute: ptr(30), Second: ptr(45), Nsec: ptr(123456789),
+		}, "T14:30:45.123456789"},
+		{"nanoseconds trailing zeros", Parts{
+			Hour: ptr(14), Minute: ptr(30), Second: ptr(45), Nsec: ptr(100000000),
+		}, "T14:30:45.1"},
+		{"nanoseconds known zero", Parts{
+			Hour: ptr(14), Minute: ptr(30), Second: ptr(45), Nsec: ptr(0),
+		}, "T14:30:45.0"},
+
+		{"nothing", Parts{}, "TBD"},
+		{"zone only", Parts{Zone: den}, "TBD America/Denver"},
+		{"date and zone", Parts{Year: ptr(2026), Month: ptr(8), Day: ptr(28), Zone: den},
+			"2026-08-28 America/Denver"},
+		{"clock and zone", Parts{Hour: ptr(14), Minute: ptr(0), Zone: den},
+			"T14:00 America/Denver"},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			d, err := New(tc.parts)
+			if err != nil {
+				t.Fatalf("New: %v", err)
+			}
+			if got := d.String(); got != tc.want {
+				t.Errorf("String() = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestIn(t *testing.T) {
+	syd := mustZone(t, "Australia/Sydney")
+	den := mustZone(t, "America/Denver")
+	ktm := mustZone(t, "Asia/Kathmandu")
+
+	t.Run("converts and keeps the same fields", func(t *testing.T) {
+		d, err := Wall(2025, time.April, 23, 23, 0, 0, 0, syd)
+		if err != nil {
+			t.Fatalf("Wall: %v", err)
+		}
+		got, err := d.In(den)
+		if err != nil {
+			t.Fatalf("In: %v", err)
+		}
+		if got.Fields() != d.Fields() {
+			t.Errorf("Fields changed: %v -> %v", d.Fields(), got.Fields())
+		}
+		// 2025-04-23 23:00 +10:00 is 2025-04-23 07:00 in Denver.
+		if want := "2025-04-23T07:00:00.0 America/Denver"; got.String() != want {
+			t.Errorf("In() = %q, want %q", got.String(), want)
+		}
+	})
+
+	t.Run("refuses a date with no time of day", func(t *testing.T) {
+		d, err := Day(2025, time.April, 23, syd)
+		if err != nil {
+			t.Fatalf("Day: %v", err)
+		}
+		_, err = d.In(den)
+		if err == nil {
+			t.Fatalf("In succeeded for a date with no time of day")
+		}
+		if !strings.Contains(err.Error(), "InAt") {
+			t.Errorf("error %q does not point at InAt", err)
+		}
+	})
+
+	t.Run("refuses a clock with a gap", func(t *testing.T) {
+		d, err := New(Parts{
+			Year: ptr(2025), Month: ptr(4), Day: ptr(23),
+			Hour: ptr(9), Second: ptr(30), Zone: syd,
+		})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		if _, err := d.In(den); err == nil {
+			t.Errorf("In succeeded for a clock with a gap")
+		}
+	})
+
+	t.Run("refuses an offset finer than the value", func(t *testing.T) {
+		// Sydney +10:00 to Kathmandu +05:45 lands on :45, which an
+		// hour-precision value cannot express.
+		d, err := New(Parts{
+			Year: ptr(2025), Month: ptr(4), Day: ptr(23), Hour: ptr(9), Zone: syd,
+		})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		if _, err := d.In(ktm); err == nil {
+			t.Errorf("In succeeded converting hour precision into a :45 offset zone")
+		}
+
+		// With the minute known it converts.
+		d2, err := New(Parts{
+			Year: ptr(2025), Month: ptr(4), Day: ptr(23),
+			Hour: ptr(9), Minute: ptr(0), Zone: syd,
+		})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		got, err := d2.In(ktm)
+		if err != nil {
+			t.Fatalf("In: %v", err)
+		}
+		if got.Fields() != d2.Fields() {
+			t.Errorf("Fields changed: %v -> %v", d2.Fields(), got.Fields())
+		}
+		if want := "2025-04-23T04:45 Asia/Kathmandu"; got.String() != want {
+			t.Errorf("In() = %q, want %q", got.String(), want)
+		}
+	})
+
+	t.Run("same zone is a no-op", func(t *testing.T) {
+		d, err := Day(2025, time.April, 23, den)
+		if err != nil {
+			t.Fatalf("Day: %v", err)
+		}
+		// Even a date with no time converts to its own zone, and a separately
+		// loaded Zone with the same name counts as the same zone.
+		again := mustZone(t, "America/Denver")
+		got, err := d.InAt(again, TimeOfDay{})
+		if err != nil {
+			t.Fatalf("InAt to the same zone: %v", err)
+		}
+		if !got.Equal(d) {
+			t.Errorf("converting to the same zone changed the value")
+		}
+	})
+
+	t.Run("a different spelling of the same zone is not the same zone", func(t *testing.T) {
+		d, err := Day(2025, time.April, 23, mustZone(t, "US/Mountain"))
+		if err != nil {
+			t.Fatalf("Day: %v", err)
+		}
+		if _, err := d.In(den); err == nil {
+			t.Errorf("In succeeded from US/Mountain to America/Denver for a bare date; " +
+				"names are the identity and these differ")
+		}
+	})
+}
+
+func TestInAt(t *testing.T) {
+	syd := mustZone(t, "Australia/Sydney")
+	mtn := mustZone(t, "America/Denver")
+
+	t.Run("the anchor decides the day", func(t *testing.T) {
+		d, err := Day(2025, time.May, 1, syd)
+		if err != nil {
+			t.Fatalf("Day: %v", err)
+		}
+		// Sydney is 16 hours ahead of Mountain on this date, so an early anchor
+		// lands on the previous Mountain day and a late one does not. This is
+		// the case that moves a booking into a different commission period.
+		early, err := d.InAt(mtn, TimeOfDay{Hour: 9})
+		if err != nil {
+			t.Fatalf("InAt: %v", err)
+		}
+		late, err := d.InAt(mtn, TimeOfDay{Hour: 17})
+		if err != nil {
+			t.Fatalf("InAt: %v", err)
+		}
+		if got, want := early.String(), "2025-04-30 America/Denver"; got != want {
+			t.Errorf("anchor 09:00 gave %q, want %q", got, want)
+		}
+		if got, want := late.String(), "2025-05-01 America/Denver"; got != want {
+			t.Errorf("anchor 17:00 gave %q, want %q", got, want)
+		}
+		if em, _ := early.Month(); em != time.April {
+			t.Errorf("early anchor should land in April, got %v", em)
+		}
+	})
+
+	t.Run("the anchor never appears in the result", func(t *testing.T) {
+		d, err := Day(2025, time.May, 1, syd)
+		if err != nil {
+			t.Fatalf("Day: %v", err)
+		}
+		got, err := d.InAt(mtn, TimeOfDay{Hour: 9, Minute: 30})
+		if err != nil {
+			t.Fatalf("InAt: %v", err)
+		}
+		if got.Fields() != d.Fields() {
+			t.Errorf("Fields changed: %v -> %v", d.Fields(), got.Fields())
+		}
+		if _, ok := got.Hour(); ok {
+			t.Errorf("the assumed time of day leaked into the result")
+		}
+	})
+
+	t.Run("refuses a value that already has a time", func(t *testing.T) {
+		d, err := Wall(2025, time.May, 1, 9, 0, 0, 0, syd)
+		if err != nil {
+			t.Fatalf("Wall: %v", err)
+		}
+		_, err = d.InAt(mtn, TimeOfDay{Hour: 9})
+		if err == nil {
+			t.Fatalf("InAt succeeded for a value that already has a time")
+		}
+		if !strings.Contains(err.Error(), "use In") {
+			t.Errorf("error %q does not point at In", err)
+		}
+	})
+
+	t.Run("refuses an anchor that does not exist", func(t *testing.T) {
+		den := mustZone(t, "America/Denver")
+		syd2 := mustZone(t, "Australia/Sydney")
+		// 2025-03-09 02:30 does not exist in Denver.
+		d, err := Day(2025, time.March, 9, den)
+		if err != nil {
+			t.Fatalf("Day: %v", err)
+		}
+		_, err = d.InAt(syd2, TimeOfDay{Hour: 2, Minute: 30})
+		if err == nil {
+			t.Fatalf("InAt accepted an anchor in the spring-forward gap")
+		}
+		if !strings.Contains(err.Error(), "does not exist") {
+			t.Errorf("error %q does not say the anchor does not exist", err)
+		}
+	})
+
+	t.Run("refuses a month-precision value", func(t *testing.T) {
+		d, err := YearMonth(2025, time.October, syd)
+		if err != nil {
+			t.Fatalf("YearMonth: %v", err)
+		}
+		if _, err := d.InAt(mtn, TimeOfDay{Hour: 9}); err == nil {
+			t.Errorf("InAt succeeded for a value with no day")
+		}
+	})
+}
