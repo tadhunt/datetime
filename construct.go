@@ -13,6 +13,10 @@ import (
 // one without a temporary: Parts{Year: Ptr(2026)}.
 //
 // Zone needs no such marker, since LoadZone never returns an empty name.
+//
+// Holding a Zone makes Parts not comparable, so == and != are compile errors.
+// They were never useful here anyway: the numeric fields are pointers, which ==
+// compares by address rather than by value.
 type Parts struct {
 	Year   *int
 	Month  *int

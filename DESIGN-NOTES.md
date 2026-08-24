@@ -331,6 +331,62 @@ Keeping the name verbatim costs one thing: `In` between two spellings of one zon
 does real work rather than short-circuiting. It produces the same components and a
 differently named zone, which is exactly what was asked for.
 
+## Why == does not compile
+
+The name is the identity, but a `Zone` also carries the `*time.Location` that name
+resolved to, because something has to hold it. `==` on a struct compares every
+field, so it compares that pointer as well — an operator that claims to answer
+"are these the same zone?" and actually answers "are these the same zone, loaded
+by the same call?".
+
+`time.LoadLocation` returns a freshly allocated `Location` on every call. The one
+exception is `UTC`, which is a package-level variable in `time` and so always the
+same pointer. That exception is what makes the bug dangerous rather than merely
+present. Tests are written in `UTC`, where `==` agrees with `Equal` on every input
+and looks correct. Production data is in real zones, where two values built from
+separately loaded zones compare unequal however identical they are. A wrong answer
+that only appears outside the test suite is worse than one that appears
+everywhere, because nothing catches it on the way in.
+
+`Zone` therefore carries a `[0]func()` field, which is zero-width and makes the
+struct non-comparable, so `==` and `!=` are compile errors. `DateTime`, `Range`
+and `Parts` inherit the property by holding one, and carry no marker of their own.
+
+That is not only economy. A type with its own marker reports `struct containing
+[0]func() cannot be compared`, which names nothing a reader can look up. Inherited,
+the compiler walks them down the chain instead: `Range` names `DateTime`,
+`DateTime` names `Zone`, and `Zone` is the type whose doc comment explains the
+rule and offers `Equal`. A redundant marker would replace that with the least
+informative message available.
+
+The field goes first in the struct: a zero-size field in final position makes Go
+pad the struct by a word, to keep a pointer to it from pointing past the
+allocation.
+
+`Zone` gets the marker too, not just `DateTime`, and that is the part worth
+arguing. A `Zone` is small, and comparing two of them is a reasonable thing to
+want. But a compile error on `DateTime` teaches callers to compare component by
+component, and every component compares correctly with `==` except the one that
+comes back from `Zone()`. Stopping at `DateTime` would aim people directly at the
+remaining trap, having just told them the type could not be trusted with `==`.
+
+The cost is real and worth stating. Neither type can be a map key, and neither can
+any struct holding one, which propagates to callers. The replacement is to key by
+`Name()`, which is the identity and therefore what a correct `==` would have
+compared anyway. `reflect.DeepEqual` still compiles and, as it happens, still
+returns true for identical values, since it follows the pointer and compares the
+`Location` contents. Nothing here relies on that.
+
+The alternative was to make `==` correct instead of impossible: drop `loc` from
+`Zone`, keep only the name, and resolve the `*time.Location` through a
+process-wide cache that `LoadZone` populates. `Zone` would then be one string,
+`==` would be exactly name equality, both types would stay comparable and usable
+as map keys, and `Equal` would be redundant. It is a clean design and it was
+rejected for what it gives up: a compile-time guarantee becomes a runtime lookup
+on the path of every `Instant` and every `In`, and the type loses the ability to
+hand a caller a `*time.Location` without consulting shared mutable state. The
+hazard is worth a compiler error, not a cache.
+
 ## Why WithDateOrder has no default
 
 `10/3/2024` is October 3rd in the United States and 10 March nearly everywhere

@@ -9,6 +9,9 @@ import "strings"
 //
 // The two ends need not share a date: a span crossing midnight ends on the
 // following day.
+//
+// Holding two DateTimes makes it not comparable either, so == and != are compile
+// errors here too. Use Equal.
 type Range struct {
 	start, end DateTime
 }

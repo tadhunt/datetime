@@ -22,6 +22,9 @@ import (
 // on some default date. Fields reports what is present.
 //
 // Its fields are unexported, so every value comes through a constructor.
+//
+// It is deliberately not comparable: holding a Zone makes == and != compile
+// errors. Use Equal, which explains why.
 type DateTime struct {
 	y, m, d        int
 	hh, mm, ss, ns int
@@ -74,9 +77,16 @@ func (d DateTime) Zone() (Zone, bool) { return d.zone, d.fields&FieldZone != 0 }
 
 // Equal reports whether d and o carry the same fields with the same values.
 //
-// Use this rather than ==. Zone holds a *time.Location, and time.LoadLocation
-// does not memoize, so two values built from separately loaded zones compare
-// unequal under == and reflect.DeepEqual even when they are identical.
+// It is the only equality this type has, because == does not compile: a Zone is
+// not comparable, and holding one makes the whole struct not comparable.
+//
+// A zone's identity is its name, but a Zone also carries the *time.Location that
+// name resolved to, and time.LoadLocation returns a fresh Location on every call
+// for every zone but UTC. == would compare that pointer too, so two values that
+// Equal reports identical would compare unequal whenever their zones were loaded
+// separately — while still agreeing with Equal on UTC, the zone the tests are
+// written in. That is an operator that passes under test and is wrong in
+// production, which is worse than one that never works at all.
 func (d DateTime) Equal(o DateTime) bool {
 	return d.fields == o.fields &&
 		d.y == o.y && d.m == o.m && d.d == o.d &&

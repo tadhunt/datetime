@@ -12,7 +12,16 @@ import (
 // The zero Zone means the zone is unknown. Any other Zone comes from LoadZone,
 // so a non-zero Zone always names a real zone, never a fixed offset and never
 // the host's ambient zone.
+//
+// It is deliberately not comparable: == and != are compile errors. Use Equal to
+// compare two zones, and IsZero to test for the unknown one. == would compare
+// the resolved *time.Location alongside the name, which is not the identity —
+// see DateTime.Equal.
+//
+// This is the one type in the package that says so itself. DateTime, Range and
+// Parts are not comparable because they hold a Zone, directly or otherwise.
 type Zone struct {
+	_    [0]func() // == is a compile error here and wherever a Zone is held; use Equal
 	name string
 	loc  *time.Location
 }
@@ -81,9 +90,17 @@ func LoadZonePrefix(s string) (Zone, int, error) {
 // Name returns the zone name exactly as it was given to LoadZone. The zero Zone
 // returns "".
 //
-// This string is the zone's identity: it is what gets serialized and what In
-// compares.
+// This string is the zone's identity: it is what gets serialized, what Equal
+// compares, and what In compares.
 func (z Zone) Name() string { return z.name }
+
+// Equal reports whether z and o are the same zone.
+//
+// It compares names, so two Zones naming the same zone are equal however each
+// was loaded. Since a name is never canonicalized, the two spellings of a linked
+// zone are two identities: LoadZone("US/Mountain") does not equal
+// LoadZone("America/Denver"). The zero Zone equals only itself.
+func (z Zone) Equal(o Zone) bool { return z.name == o.name }
 
 // Location returns the underlying *time.Location, for interoperating with the
 // standard library. It is nil for the zero Zone.

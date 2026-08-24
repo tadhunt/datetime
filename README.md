@@ -247,6 +247,28 @@ date := d.Only(datetime.FieldsDate | datetime.FieldZone)  // drop the clock
 whole, err := date.With(clock)                            // errors on a conflict
 ```
 
+## Comparing them
+
+`==` does not compile on `DateTime`, `Zone` or `Range`. Use `Equal`:
+
+```go
+a.Equal(b)      // same fields with the same values, zone names included
+r.Equal(s)      // both ends Equal
+z.Equal(other)  // same zone name
+```
+
+A `Zone` carries its name, which is its identity, and the `*time.Location` that
+name resolved to. `==` would compare the pointer alongside the name, and
+`time.LoadLocation` returns a fresh `Location` on every call for every zone but
+`UTC` — so `==` would report identical values as different everywhere except in
+tests, which are written in `UTC`. `Zone` carries a zero-width `[0]func()` field
+so that the compiler rejects `==` rather than leaving it to a code review, and
+`DateTime`, `Range` and `Parts` inherit that by holding one.
+
+It costs something: these types cannot be map keys, and neither can a struct that
+holds one. Key by `z.Name()` instead, which is what a correct `==` would have
+compared. Ordering is unaffected — see `Compare` above.
+
 ## Parsing
 
 `grammar.peg` at the repository root is the normative definition of the accepted

@@ -1,6 +1,7 @@
 package datetime
 
 import (
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -380,8 +381,10 @@ func TestPartsRoundTripEveryMask(t *testing.T) {
 }
 
 // TestEqualNotPointerEquality guards the reason Equal exists: time.LoadLocation
-// does not memoize, so == and reflect.DeepEqual compare the *time.Location
-// pointers and report identical values as different.
+// returns a fresh *time.Location on every call for every zone but UTC, so an
+// equality that compared the pointer alongside the name would report identical
+// values as different. TestNotComparable covers the other half, that == cannot
+// be written at all.
 func TestEqualNotPointerEquality(t *testing.T) {
 	a := mustZone(t, "America/Denver")
 	b := mustZone(t, "America/Denver")
@@ -401,7 +404,46 @@ func TestEqualNotPointerEquality(t *testing.T) {
 	if !da.Equal(db) {
 		t.Errorf("Equal() = false for identical values built from separately loaded zones")
 	}
-	if da == db {
-		t.Errorf("== unexpectedly true; the pointers were supposed to differ")
+	if !a.Equal(b) {
+		t.Errorf("Zone.Equal() = false for one zone name loaded twice")
+	}
+}
+
+// TestNotComparable checks that the types built on a Zone stay non-comparable,
+// so == on them is a compile error rather than a comparison that silently
+// includes the *time.Location. Only Zone carries the zero-width field that
+// arranges this, and the rest inherit it by holding one, so dropping that single
+// field while editing the struct would quietly restore == on all four.
+func TestNotComparable(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		typ  reflect.Type
+	}{
+		{"DateTime", reflect.TypeOf(DateTime{})},
+		{"Zone", reflect.TypeOf(Zone{})},
+		{"Range", reflect.TypeOf(Range{})},
+		{"Parts", reflect.TypeOf(Parts{})},
+	} {
+		if tc.typ.Comparable() {
+			t.Errorf("%s is comparable: == on it would compare the zone's *time.Location, not its name", tc.name)
+		}
+	}
+}
+
+// TestZoneEqualComparesNames pins Equal to the name rather than the zone the
+// name resolves to. Two spellings of one tzdata zone are two identities, the
+// same rule In follows.
+func TestZoneEqualComparesNames(t *testing.T) {
+	denver := mustZone(t, "America/Denver")
+	mountain := mustZone(t, "US/Mountain")
+
+	if denver.Equal(mountain) {
+		t.Errorf("Equal() = true for %q and %q, which are distinct identities", denver, mountain)
+	}
+	if denver.Equal(Zone{}) || (Zone{}).Equal(denver) {
+		t.Errorf("Equal() = true for a known zone and the unknown one")
+	}
+	if !(Zone{}).Equal(Zone{}) {
+		t.Errorf("Equal() = false for two unknown zones")
 	}
 }
