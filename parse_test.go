@@ -200,6 +200,33 @@ func TestParseRejects(t *testing.T) {
 			deny: "timezone",
 		},
 		{
+			// The separator present and the time after it not a time at all.
+			// This is the mirror of the tab cases above and fails differently:
+			// there the pipe is missing, here it is written and honoured, and
+			// the text after it matches no clock. DateAndTime therefore fails
+			// outright, and ordered choice falls through to DateOnly, which
+			// would take "| NOT_A_TIME EST" as the zone and blame the pipe.
+			//
+			// The neighbouring "unbounded hours" case does not reach that path,
+			// because 123-456PM does match a clock — the leading 12 — so
+			// DateAndTime succeeds and Spec fails at EOF instead. A time that
+			// matches nothing is the case that needs the guard.
+			name: "pipe honoured, time is not a time",
+			in:   "November 14, 2026 | NOT_A_TIME EST",
+			opts: usOpts(),
+			want: "cannot parse",
+			deny: "timezone",
+		},
+		{
+			// The same with no trailing zone, so nothing at all follows the
+			// junk that a zone lookup could be blamed for.
+			name: "pipe honoured, time is not a time, no zone",
+			in:   "2026-11-14 | NOT_A_TIME",
+			opts: usOpts(),
+			want: "cannot parse",
+			deny: "timezone",
+		},
+		{
 			name: "ambiguous clock",
 			in:   "April 11, 2026 | 5:00 - 6:30 EST",
 			opts: usOpts(),

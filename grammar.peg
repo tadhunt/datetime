@@ -293,7 +293,7 @@ Word <- [a-zA-Z]+ { return string(c.text), nil }
 // resolver, and the default one ends it at any character the host calls a space.
 // A no-break space therefore ends a zone but does not separate a date from a time.
 //
-// Two constraints keep it from swallowing malformed input. It must be separated
+// Three constraints keep it from swallowing malformed input. It must be separated
 // by whitespace, and it must not itself be a time span — otherwise a date and a
 // time joined by only a tab would parse as a date whose zone is "2:00PM-3:30PM
 // EST", and the reader would be told their timezone is bad when their separator
@@ -304,13 +304,21 @@ Word <- [a-zA-Z]+ { return string(c.text), nil }
 // Blank is the ordered fallback, so a value may end in whitespace with no zone
 // at all.
 //
-// The third constraint is RangeTail, which stops the zone before the dash that
+// The third is !"|", which is the same mistake from the other side: the separator
+// present and the time after it malformed. "{Date} | NOT_A_TIME EST" fails
+// DateAndTime at the time span, and ordered choice then reaches DateOnly, which
+// would take "| NOT_A_TIME EST" as the zone and report the pipe as a bad timezone.
+// A zone never begins with the separator, so refusing it here leaves the failure
+// where it belongs, at the text that is not a time. Only the first character is
+// constrained; nothing is assumed about the rest of a name.
+//
+// The fourth constraint is RangeTail, which stops the zone before the dash that
 // joins two whole endpoints. It is tested twice: at the head, so that an endpoint
 // with no zone does not take the dash as one, and inside Rest, so that an endpoint
 // with a zone stops after it.
 ZoneText <- ZoneTail / Blank
 
-ZoneTail <- !RangeTail [ \t]+ !TimeSpan t:Rest {
+ZoneTail <- !RangeTail [ \t]+ !"|" !TimeSpan t:Rest {
     return t, nil
 }
 

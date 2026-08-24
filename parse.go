@@ -69,9 +69,19 @@ func parseSpec(src string, fallbackZone Zone, opts ...Option) (Range, error) {
 		return Range{}, fmt.Errorf("datetime: empty input")
 	}
 
+	// The generated parser's own message is deliberately discarded. It names the
+	// rules and character classes it expected — `"X"i`, `[ \t]`, `TBDWord` — which
+	// are productions in grammar.peg and mean nothing to a caller who wrote a date.
+	//
+	// Its position is dropped with them, and that is the less obvious half. A PEG
+	// reports the furthest point any alternative reached, which is not where the
+	// mistake is: "8/14/2024\t2:00PM EST" is wrong at the tab, and the furthest
+	// point is the zone at the end. Quoting a position there would send the reader
+	// to the one part of their input that is correct. The whole input is short and
+	// is quoted here, so it costs little to say only what is certain.
 	got, err := parser.Parse("", []byte(src))
 	if err != nil {
-		return Range{}, fmt.Errorf("datetime: cannot parse %q: %w", src, err)
+		return Range{}, fmt.Errorf("datetime: cannot parse %q", src)
 	}
 	spec, ok := got.(*parser.Spec)
 	if !ok {
