@@ -89,7 +89,14 @@ func (d DateTime) In(dest Zone) (DateTime, error) {
 		}
 	}
 
-	return out.Only(d.fields), nil
+	// A conversion eastward across the end of the range leaves it: 9999-12-31
+	// late in the day becomes year 10000 somewhere far enough east, and the year
+	// slot cannot write that.
+	res := out.Only(d.fields)
+	if err := res.validate(); err != nil {
+		return DateTime{}, err
+	}
+	return res, nil
 }
 
 // InAt converts d into dest, using anchor as the assumed time of day in d's own
@@ -137,5 +144,9 @@ func (d DateTime) InAt(dest Zone, anchor TimeOfDay) (DateTime, error) {
 		zone:   dest,
 		fields: FieldsDate | FieldZone,
 	}
-	return out.Only(d.fields), nil
+	res := out.Only(d.fields)
+	if err := res.validate(); err != nil {
+		return DateTime{}, err
+	}
+	return res, nil
 }

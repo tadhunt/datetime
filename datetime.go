@@ -136,6 +136,11 @@ func (d DateTime) Only(f Fields) DateTime {
 // It combines two partial descriptions of one value, and errors on any component
 // set on both sides with different values, the zone included.
 //
+// It also errors where the combination cannot exist, even though each side can.
+// February 29 with no year is legal until a year arrives to disprove it, so
+// merging one with 2027 is an error rather than a value the type says is
+// impossible.
+//
 // A caller that wants one side to win says so by narrowing first, which cannot
 // error because it leaves nothing set on both sides:
 //
@@ -178,6 +183,14 @@ func (d DateTime) With(o DateTime) (DateTime, error) {
 			return DateTime{}, fmt.Errorf("datetime: cannot merge: zone is %q on one side and %q on the other",
 				d.zone.name, o.zone.name)
 		}
+	}
+
+	// Two values that are each possible can combine into one that is not: a
+	// February 29 with no year is legal until a year arrives to disprove it. This
+	// is the only operation that can compose an impossible value out of possible
+	// ones, Only being able to remove fields but never add them.
+	if err := out.validate(); err != nil {
+		return DateTime{}, err
 	}
 	return out, nil
 }

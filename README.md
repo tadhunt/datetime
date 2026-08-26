@@ -177,14 +177,27 @@ den, err := datetime.LoadZone("America/Denver")
 d, err := datetime.Day(2026, time.August, 28, den)          // a date
 d, err := datetime.YearMonth(2026, time.October, den)       // a month
 d, err := datetime.Wall(2026, time.August, 28, 14, 0, 0, 0, den)
-d := datetime.FromInstant(time.Now(), den)                  // that moment, read in Denver
+d, err := datetime.FromInstant(time.Now(), den)             // that moment, read in Denver
+d, err := datetime.Now(den)                                 // the same, said once
 d := datetime.Unknown()                                     // nothing known
 ```
+
+`Now` is the only function here that reads the system clock, and the only ambient
+dependency in the package — `LoadZone` refuses `"Local"` for the same reason it is
+worth a moment's thought. Code whose behaviour at a boundary matters, a pay period
+or a billing cut-off, should hold its own clock and call `FromInstant`, so that
+the boundary can be tested.
 
 `FromInstant` is the one bridge from `time.Time`. It converts rather than
 relabels: a `time.Time` is an absolute instant and its own `Location` is only a
 lens, so the zone it arrives in is irrelevant and the components come out as
 Denver would show them. Every component is set, including the zone you named.
+
+It errors on two inputs it cannot express: the zero `Zone`, since an instant has
+no components until something says where to read it, and a year outside 0–9999,
+which a `time.Time` holds happily and the four-digit year slot does not. Being
+the one entry point for outside data, it is also the one most likely to be handed
+either.
 
 It is not reversible through a daylight-saving fold. When Denver clocks fall back,
 01:30 happens twice; civil fields cannot distinguish the two, and `Instant`
@@ -268,6 +281,48 @@ so that the compiler rejects `==` rather than leaving it to a code review, and
 It costs something: these types cannot be map keys, and neither can a struct that
 holds one. Key by `z.Name()` instead, which is what a correct `==` would have
 compared. Ordering is unaffected — see `Compare` above.
+
+## Arithmetic
+
+One component per call, moving civil fields rather than instants:
+
+```go
+d, err := start.AddDays(14)     // and AddYears, AddMonths, AddHours,
+                                // AddMinutes, AddSeconds, AddNanoseconds
+```
+
+Fourteen days after March 1 is March 15 whether or not a transition falls between
+them. Going through instants and adding 14×24h gets that wrong twice a year.
+
+Each operation requires the component it moves and every coarser one, so that a
+carry always has somewhere to go — `AddHours` on a bare `T23:00` would produce a
+day rollover with no day to put it in, and says so instead. A zone is never
+required; where there is one it is not used to compute the fields, only to resolve
+them afterwards.
+
+There is no `EndOfMonth`, because it is two primitives and the library does not
+ship the compositions — the same reason `Compare` has no `After`:
+
+```go
+first, err := datetime.Day(2026, time.February, 1, z)
+next, err := first.AddMonths(1)
+last, err := next.AddDays(-1)                    // 2026-02-28, leap years included
+```
+
+A result the calendar or the zone will not carry is **resolved, not refused**. A
+day past the end of the target month clamps to the last day of it, so January 31
+plus one month is February 28. A wall time the clocks skipped moves later by the
+length of the gap, so 02:30 on a spring-forward day in `America/Denver` becomes
+03:30. Both match `java.time`, `Temporal`, .NET and the rest; `DESIGN-NOTES.md`
+has the comparison, and the reason `Wall` still refuses what arithmetic resolves.
+
+What remains an error is only what the value cannot hold: a component the
+operation needs, or a year outside 0–9999.
+
+There is deliberately no multi-field `Add`. Month-then-day and day-then-month give
+different answers — `2026-01-10` plus 25 days plus a month is March 4, the same
+two in the other order is March 7 — so a single call would have to bury the choice
+in a doc comment instead of leaving it at the call site.
 
 ## Parsing
 

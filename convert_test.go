@@ -261,3 +261,54 @@ func TestInAt(t *testing.T) {
 		}
 	})
 }
+
+// TestConvertOffTheEndOfTheRange covers the one way a conversion can leave what
+// the type holds. Both paths build their result from a real instant, so every
+// component is a real one; the year is the only field that can land outside its
+// slot, and only at the very end of the range going far enough east.
+//
+// It is a narrow case, but it is the difference between an error and a value
+// whose String is five digits wide and does not parse back.
+func TestConvertOffTheEndOfTheRange(t *testing.T) {
+	utc := mustZone(t, "UTC")
+	// Kiritimati is +14, the furthest zone ahead of UTC.
+	line := mustZone(t, "Pacific/Kiritimati")
+
+	t.Run("In", func(t *testing.T) {
+		last, err := Wall(9999, time.December, 31, 23, 0, 0, 0, utc)
+		if err != nil {
+			t.Fatalf("Wall: %v", err)
+		}
+		got, err := last.In(line)
+		if err == nil {
+			t.Fatalf("In produced %s, which is past the end of the year slot", got)
+		}
+		if !strings.Contains(err.Error(), "year") {
+			t.Errorf("error %q does not name the year", err)
+		}
+	})
+
+	t.Run("InAt", func(t *testing.T) {
+		last, err := Day(9999, time.December, 31, utc)
+		if err != nil {
+			t.Fatalf("Day: %v", err)
+		}
+		got, err := last.InAt(line, TimeOfDay{Hour: 23})
+		if err == nil {
+			t.Fatalf("InAt produced %s, which is past the end of the year slot", got)
+		}
+		if !strings.Contains(err.Error(), "year") {
+			t.Errorf("error %q does not name the year", err)
+		}
+	})
+
+	t.Run("a conversion that stays inside the range still works", func(t *testing.T) {
+		d, err := Wall(9999, time.December, 31, 1, 0, 0, 0, utc)
+		if err != nil {
+			t.Fatalf("Wall: %v", err)
+		}
+		if _, err := d.In(line); err != nil {
+			t.Errorf("In errored on a conversion that stays in range: %v", err)
+		}
+	})
+}

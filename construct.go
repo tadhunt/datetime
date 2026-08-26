@@ -136,6 +136,12 @@ func Wall(y int, m time.Month, day, hh, mm, ss, ns int, z Zone) (DateTime, error
 // Location is only a lens on it, so t's own zone does not affect the result: the
 // components are the ones z would show for that moment.
 //
+// It errors on the zero Zone, since an instant has no components until something
+// says where to read it, and on a year outside 0-9999, which a time.Time can hold
+// and this type cannot: the canonical form writes exactly four year digits, so a
+// wider one would not parse back. Both go through the same validate every other
+// value does, rather than being checked here where they could drift from it.
+//
 // It does not survive a round trip through a daylight-saving fold. A wall clock
 // that occurs twice is stored once, and Instant returns the earlier of the two,
 // so an instant taken from the later occurrence does not come back. Hold on to
@@ -144,15 +150,47 @@ func Wall(y int, m time.Month, day, hh, mm, ss, ns int, z Zone) (DateTime, error
 // This is the only function that accepts a time.Time. To drop components
 // afterwards, narrow the result:
 //
-//	FromInstant(t, z).Only(FieldsDate | FieldZone)
-func FromInstant(t time.Time, z Zone) DateTime {
+//	d, err := FromInstant(t, z)
+//	if err != nil {
+//		return err
+//	}
+//	date := d.Only(FieldsDate | FieldZone)
+func FromInstant(t time.Time, z Zone) (DateTime, error) {
+	if z.IsZero() {
+		return DateTime{}, fmt.Errorf("datetime: cannot express an instant without a zone")
+	}
 	t = t.In(z.loc)
-	return DateTime{
+	out := DateTime{
 		y: t.Year(), m: int(t.Month()), d: t.Day(),
 		hh: t.Hour(), mm: t.Minute(), ss: t.Second(), ns: t.Nanosecond(),
 		zone:   z,
 		fields: FieldsAll,
 	}
+	if err := out.validate(); err != nil {
+		return DateTime{}, err
+	}
+	return out, nil
+}
+
+// Now returns the present moment expressed in zone z, with every component known.
+//
+// It is the only function in this package that reads the system clock, and the
+// only ambient dependency in it at all — LoadZone refuses "Local" for the same
+// reason this one is worth thinking about before reaching for. Code whose
+// behaviour at a boundary matters, a pay period or a billing cut-off, should hold
+// its own clock and call FromInstant, so that the boundary can be tested.
+//
+// It errors on the zero Zone, there being no components to read without one.
+//
+// To keep only today's date:
+//
+//	d, err := Now(z)
+//	if err != nil {
+//		return err
+//	}
+//	today := d.Only(FieldsDate | FieldZone)
+func Now(z Zone) (DateTime, error) {
+	return FromInstant(time.Now(), z)
 }
 
 // daysInMonth returns the length of month m. With the year unknown, February

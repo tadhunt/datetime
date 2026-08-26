@@ -185,6 +185,131 @@ some year, 30 in none. February 30 is refused whatever the year; February 29 wit
 no year is accepted, and is checked again if a year is later supplied through
 `With`.
 
+That rule governs what a caller **asserts**. Arithmetic reaches the same states by
+a different route and is treated differently; see below.
+
+## Where arithmetic parts company with construction
+
+`AddMonths(1)` on January 31 is a request for "next month". It is not a claim that
+February 31 exists. `AddDays(1)` onto 02:30 the day before a spring-forward is not
+a claim about a wall time that never occurred. In both cases the caller supplied
+something valid and the calendar or the zone refused to carry it, which is not the
+same event as an upstream system handing over a date nobody meant.
+
+Refusing them would also be unusable. Month-end arithmetic is most of what pay
+periods and billing cycles do, and a transition arrives twice a year in most
+zones; a library that errors on both forces a check at every call site, and the
+check is hard to write because nothing here exports a "is this wall time real"
+primitive.
+
+So the line is: **refuse what the caller asserts and the calendar or the zone
+denies; resolve by a defined rule what arithmetic reaches.** `Wall` still refuses
+02:30 on a spring-forward day. `AddDays` moves it.
+
+Two rules follow, and neither is invented here.
+
+**A day past the end of the target month clamps to the last day of it.** January
+31 plus one month is February 28, or 29 in a leap year.
+
+**A wall time the clocks skipped resolves with the offset in force before the
+transition**, which lands the value later by the length of the gap: 02:30 in
+America/Denver on 2025-03-09 becomes 03:30.
+
+The second is not a new policy. `Instant` already resolves a *fold* by returning
+the earlier of the two occurrences — the one still on the pre-transition offset —
+and says the opposite transition "needs no rule here, because a wall time that
+never occurred cannot be constructed." Arithmetic is exactly what falsifies that
+condition, so the rule it deferred came due. Stated once for both: read a wall
+time the zone disturbs with the offset in force before the transition. At a fold
+that picks the earlier occurrence; at a gap it lands past the end of it.
+
+`intervalStart` already walks the candidate offsets and keeps the earliest whose
+local rendering is not before the wall time asked for. Inside a gap only the
+pre-transition reading survives that test, so `Compare`'s question and this one
+have a single answer and there is one walk, not two.
+
+### The convergent design
+
+None of this is idiosyncratic. Every mainstream civil-date library resolves rather
+than refuses, and resolves the same way:
+
+| library | Jan 31 + 1 month | skipped wall time | repeated wall time |
+|---|---|---|---|
+| this library | Feb 28 | later by the gap | earlier |
+| `java.time` | Feb 28 | later by the gap | earlier |
+| JS `Temporal` (defaults) | Feb 28 | later by the gap | earlier |
+| .NET `DateTime.AddMonths` | Feb 28 | — | — |
+| Joda-Time | Feb 28 | later by the gap | earlier |
+| `dateutil.relativedelta`, Rails, Rust `chrono` | Feb 28 | — | — |
+| Go `time.AddDate` | **Mar 3** | not guaranteed | not guaranteed |
+| PHP `strtotime` | **Mar 3** | — | — |
+
+`java.time`'s javadoc describes the clamp as this library implements it: add to
+the month field, check whether the result is invalid, adjust the day to the last
+valid day. Its `ZonedDateTime.ofLocal` adjusts a gap "to be later by the length of
+the gap" and takes the earlier offset at an overlap. `Temporal` calls its default
+disambiguation mode `compatible` precisely because it matches `java.time`.
+
+Go is the outlier, and its own documentation gives the example: "adding one month
+to October 31 yields December 1, the normalized form of November 31" — November
+skipped entirely. That is coherent for `time.Time`, which is an instant with
+normalizable fields, and it is the wrong model for a civil date. It is also not a
+function on the values here: normalizing February 31 means adding three days to
+February 28 or two to February 29, and `XXXX-01-31` does not know which. Clamping
+stays total on the same input.
+
+On the zone side Go is not wrong, only undefined: `time.Date` says of a skipped or
+repeated wall time that "it does not guarantee which" of the two zones the result
+lands in. This library guarantees it, and the guarantee is the behaviour Go
+already exhibits.
+
+### Why there is no multi-field Add
+
+`AddDate(years, months, days)` invites one call where this package requires three,
+so its absence needs a reason. The reason is that multi-field arithmetic is not
+commutative, and no order is more correct than the other:
+
+```
+2026-01-10 .AddDays(25).AddMonths(1)  →  2026-02-04  →  2026-03-04
+2026-01-10 .AddMonths(1).AddDays(25)  →  2026-02-10  →  2026-03-07
+```
+
+Both succeed; they are three days apart, because the months they cross have
+different lengths. A single call would have to pick one order and document it,
+leaving every caller to remember which. Separate operations put the order at the
+call site, where it is visible in the code rather than in a doc comment.
+
+Note that Go's `AddDate` does not escape this either: it adds all three fields and
+normalizes once, so January 31 plus one month twice is April 3 while plus two
+months at once is March 31. Clamping is non-associative in the same way — March 28
+against March 31 — which is a property of calendars, not of a choice made here.
+
+### What each operation requires
+
+`AddX` requires component X and every coarser component, because that is what a
+carry needs in order to have somewhere to land. It bites at both ends of the
+value. `AddHours` on a bare `T23:00` would roll past midnight with no day to put
+the rollover in. `AddMonths` on `XXXX-01-31` would roll past December with no year
+to carry into — so a value can carry both components the operation names and still
+be refused, which is the half of the rule that surprises.
+
+That closes a loop with the section above. Arithmetic never meets an unknown-year
+February: the year is required before a month can move, so the clamp always knows
+whether February has 28 days or 29. `daysInMonth`'s answer of 29 for an unknown
+year belongs to construction alone, where the question is whether a value can be
+disproved rather than which day to land on.
+
+A zone is never required: the fields are computed without it, and it is consulted
+only to resolve the result, which is why the same arithmetic on the same fields
+can differ between a zoned value and an unzoned one.
+
+The one error the resolution rule can still produce is a gap that is not a whole
+number of the value's unit — a minute-precision value moved across a gap of
+fourteen minutes and forty-four seconds would land on a second it has no field
+for. `In` reports the same condition when two zones' offsets differ more finely
+than the clock, and the message is the same. Historical LMT transitions supply
+real examples, so this is reachable rather than theoretical.
+
 ## Ordering two clocks when components are unknown
 
 The midnight roll moves a range's end to the following day when the end is

@@ -21,6 +21,18 @@ func mustZone(t *testing.T, name string) Zone {
 	return z
 }
 
+// mustFromInstant is FromInstant for the tests that supply a moment well inside
+// the representable range, where its error cannot fire and checking it at every
+// call would only obscure the assertion being made.
+func mustFromInstant(t *testing.T, tm time.Time, z Zone) DateTime {
+	t.Helper()
+	d, err := FromInstant(tm, z)
+	if err != nil {
+		t.Fatalf("FromInstant(%s, %s): %v", tm, z, err)
+	}
+	return d
+}
+
 func TestZeroValueKnowsNothing(t *testing.T) {
 	for _, d := range []DateTime{{}, Unknown()} {
 		if !d.IsZero() {
@@ -187,7 +199,7 @@ func TestFromInstantSetsEverything(t *testing.T) {
 	den := mustZone(t, "America/Denver")
 	t0 := time.Date(2025, time.June, 15, 18, 30, 45, 123456789, time.UTC)
 
-	d := FromInstant(t0, den)
+	d := mustFromInstant(t, t0, den)
 	if got := d.Fields(); got != FieldsAll {
 		t.Fatalf("Fields() = %v, want all", got)
 	}
@@ -205,7 +217,7 @@ func TestFromInstantSetsEverything(t *testing.T) {
 
 func TestOnlyIsIntersection(t *testing.T) {
 	den := mustZone(t, "America/Denver")
-	full := FromInstant(time.Date(2025, time.June, 15, 18, 30, 45, 123456789, time.UTC), den)
+	full := mustFromInstant(t, time.Date(2025, time.June, 15, 18, 30, 45, 123456789, time.UTC), den)
 
 	t.Run("narrows to a date", func(t *testing.T) {
 		got := full.Only(FieldsDate | FieldZone)
@@ -318,6 +330,40 @@ func TestWith(t *testing.T) {
 		}
 		if !got.Equal(date) {
 			t.Errorf("narrowed merge changed the value")
+		}
+	})
+
+	// With is the only operation that can compose an impossible value out of two
+	// possible ones, so it is the only one that has to validate the result. Every
+	// subtest above merges components that were already compatible, which is why
+	// this went unnoticed: the merge logic was covered and the check it owes was
+	// not.
+	t.Run("errors on a combination that cannot exist", func(t *testing.T) {
+		leapDay, err := New(Parts{Month: ptr(2), Day: ptr(29)})
+		if err != nil {
+			t.Fatalf("New: February 29 with no year should be legal: %v", err)
+		}
+		common, err := New(Parts{Year: ptr(2027)})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+
+		got, err := leapDay.With(common)
+		if err == nil {
+			t.Fatalf("With produced %s: February 29 does not exist in 2027", got)
+		}
+		if !strings.Contains(err.Error(), "29") {
+			t.Errorf("error %q does not name the day that cannot exist", err)
+		}
+
+		// The same merge against a leap year is not an error, so the check is
+		// testing the calendar rather than refusing every late-arriving year.
+		leap, err := New(Parts{Year: ptr(2028)})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		if _, err := leapDay.With(leap); err != nil {
+			t.Errorf("With rejected February 29 in leap year 2028: %v", err)
 		}
 	})
 }
