@@ -52,8 +52,8 @@ func (d DateTime) IsZero() bool { return d.fields == 0 }
 func (d DateTime) Year() (int, bool) { return d.y, d.fields&FieldYear != 0 }
 
 // Month returns the month, and whether it is known.
-func (d DateTime) Month() (time.Month, bool) {
-	return time.Month(d.m), d.fields&FieldMonth != 0
+func (d DateTime) Month() (Month, bool) {
+	return Month(d.m), d.fields&FieldMonth != 0
 }
 
 // Day returns the day of the month, and whether it is known.
@@ -68,25 +68,34 @@ func (d DateTime) Minute() (int, bool) { return d.mm, d.fields&FieldMinute != 0 
 // Second returns the second, and whether it is known.
 func (d DateTime) Second() (int, bool) { return d.ss, d.fields&FieldSecond != 0 }
 
-// Nanosecond returns the nanosecond, and whether it is known. It is separate
-// from Second: a value known only to the second must not claim a nanosecond.
+// Nanosecond returns the nanosecond, and whether it is known.
 func (d DateTime) Nanosecond() (int, bool) { return d.ns, d.fields&FieldNanosecond != 0 }
 
 // Zone returns the time zone, and whether it is known.
 func (d DateTime) Zone() (Zone, bool) { return d.zone, d.fields&FieldZone != 0 }
 
+// Weekday returns the day of the week, and whether it is known.
+//
+// It requires the whole date and nothing more. The year is part of that: the 8th
+// of February is a Sunday in 2026 and a Thursday in 2027.
+func (d DateTime) Weekday() (Weekday, bool) {
+	if d.Missing(FieldsDate) != 0 {
+		return 0, false
+	}
+	// daysFromCivil counts from 0000-03-01, and 1970-01-01 — day 719468 — was a
+	// Thursday, which fixes the offset. The modulo is written to floor so that the
+	// two months before the epoch, which have negative day numbers, land right.
+	n := daysFromCivil(d.y, d.m, d.d) + 3
+	return Weekday(((n % 7) + 7) % 7), true
+}
+
 // Equal reports whether d and o carry the same fields with the same values.
 //
-// It is the only equality this type has, because == does not compile: a Zone is
-// not comparable, and holding one makes the whole struct not comparable.
+// It is the only equality this type has: holding a Zone makes == a compile error.
+// Zones compare by name, so two values built from separately loaded zones of the
+// same name are Equal.
 //
-// A zone's identity is its name, but a Zone also carries the *time.Location that
-// name resolved to, and time.LoadLocation returns a fresh Location on every call
-// for every zone but UTC. == would compare that pointer too, so two values that
-// Equal reports identical would compare unequal whenever their zones were loaded
-// separately — while still agreeing with Equal on UTC, the zone the tests are
-// written in. That is an operator that passes under test and is wrong in
-// production, which is worse than one that never works at all.
+// See DESIGN-NOTES.md for why == is refused rather than left to work.
 func (d DateTime) Equal(o DateTime) bool {
 	return d.fields == o.fields &&
 		d.y == o.y && d.m == o.m && d.d == o.d &&
@@ -211,7 +220,7 @@ func (d DateTime) Instant() (time.Time, error) {
 	if missing := d.Missing(FieldsAll); missing != 0 {
 		return time.Time{}, fmt.Errorf("datetime: no instant: %s unknown", missing)
 	}
-	got := resolve(d.y, time.Month(d.m), d.d, d.hh, d.mm, d.ss, d.ns, d.zone.loc)
+	got := resolve(d.y, Month(d.m), d.d, d.hh, d.mm, d.ss, d.ns, d.zone.loc)
 	if len(got) == 0 {
 		// Unreachable via the constructors, which reject nonexistent wall
 		// times. Reachable only if tzdata changed under a stored value.

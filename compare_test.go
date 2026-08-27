@@ -172,6 +172,53 @@ func TestCompareWhichFieldsNotHowMany(t *testing.T) {
 // guarantee, and the one an "instants when both have them" implementation
 // silently violates. sort.Slice with an intransitive comparator produces
 // arbitrary output rather than an error, so this cannot be caught by inspection.
+// TestCompareSpecificityIsAntisymmetric covers both directions of the tie-break
+// between two values neither of which can be placed on a timeline. Testing one
+// direction leaves the other free to return the same sign, which would make the
+// ordering inconsistent rather than merely wrong.
+func TestCompareSpecificityIsAntisymmetric(t *testing.T) {
+	coarse, err := New(Parts{Month: ptr(8)})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	fine, err := New(Parts{Month: ptr(8), Day: ptr(28)})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	if got := coarse.Compare(fine); got >= 0 {
+		t.Errorf("coarse.Compare(fine) = %d, want negative: what knows less sorts first", got)
+	}
+	if got := fine.Compare(coarse); got <= 0 {
+		t.Errorf("fine.Compare(coarse) = %d, want positive", got)
+	}
+
+	// The same rule breaks the tie between two values that can be placed and land
+	// on the same instant: a date and that date's midnight begin together, so only
+	// what each carries can separate them.
+	t.Run("placed values that begin together", func(t *testing.T) {
+		den := mustZone(t, "America/Denver")
+
+		date, err := Day(2026, August, 28, den)
+		if err != nil {
+			t.Fatalf("Day: %v", err)
+		}
+		midnight, err := New(Parts{
+			Year: ptr(2026), Month: ptr(8), Day: ptr(28), Hour: ptr(0), Zone: den,
+		})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+
+		if got := date.Compare(midnight); got >= 0 {
+			t.Errorf("date.Compare(midnight) = %d, want negative", got)
+		}
+		if got := midnight.Compare(date); got <= 0 {
+			t.Errorf("midnight.Compare(date) = %d, want positive", got)
+		}
+	})
+}
+
 func TestCompareIsStrictWeakOrdering(t *testing.T) {
 	zones := []Zone{
 		mustZone(t, "America/Denver"),
@@ -300,10 +347,10 @@ func TestOffsetReferenceIsFixed(t *testing.T) {
 func TestIntervalStartAtAGap(t *testing.T) {
 	lhi := mustZone(t, "Australia/Lord_Howe")
 
-	if got := resolve(2025, time.October, 5, 2, 0, 0, 0, lhi.Location()); len(got) != 0 {
+	if got := resolve(2025, October, 5, 2, 0, 0, 0, lhi.Location()); len(got) != 0 {
 		t.Fatalf("premise failed: 02:00 resolves to %v in Lord Howe", got)
 	}
-	gapEnd := resolve(2025, time.October, 5, 2, 30, 0, 0, lhi.Location())
+	gapEnd := resolve(2025, October, 5, 2, 30, 0, 0, lhi.Location())
 	if len(gapEnd) != 1 {
 		t.Fatalf("premise failed: 02:30 resolves to %v", gapEnd)
 	}

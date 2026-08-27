@@ -103,13 +103,13 @@ func (d DateTime) Parts() Parts {
 }
 
 // Day returns a calendar date with no time of day.
-func Day(y int, m time.Month, day int, z Zone) (DateTime, error) {
+func Day(y int, m Month, day int, z Zone) (DateTime, error) {
 	mi, di := int(m), day
 	return New(Parts{Year: &y, Month: &mi, Day: &di, Zone: z})
 }
 
 // YearMonth returns a month with no day and no time of day.
-func YearMonth(y int, m time.Month, z Zone) (DateTime, error) {
+func YearMonth(y int, m Month, z Zone) (DateTime, error) {
 	mi := int(m)
 	return New(Parts{Year: &y, Month: &mi, Zone: z})
 }
@@ -121,7 +121,7 @@ func YearMonth(y int, m time.Month, z Zone) (DateTime, error) {
 // never occurred and is rejected rather than adjusted.
 //
 // A wall time that occurs twice is not an error. See Instant.
-func Wall(y int, m time.Month, day, hh, mm, ss, ns int, z Zone) (DateTime, error) {
+func Wall(y int, m Month, day, hh, mm, ss, ns int, z Zone) (DateTime, error) {
 	mi := int(m)
 	return New(Parts{
 		Year: &y, Month: &mi, Day: &day,
@@ -136,11 +136,8 @@ func Wall(y int, m time.Month, day, hh, mm, ss, ns int, z Zone) (DateTime, error
 // Location is only a lens on it, so t's own zone does not affect the result: the
 // components are the ones z would show for that moment.
 //
-// It errors on the zero Zone, since an instant has no components until something
-// says where to read it, and on a year outside 0-9999, which a time.Time can hold
-// and this type cannot: the canonical form writes exactly four year digits, so a
-// wider one would not parse back. Both go through the same validate every other
-// value does, rather than being checked here where they could drift from it.
+// It errors on the zero Zone, and on a year outside 0-9999, which a time.Time can
+// hold and this type cannot.
 //
 // It does not survive a round trip through a daylight-saving fold. A wall clock
 // that occurs twice is stored once, and Instant returns the earlier of the two,
@@ -174,13 +171,10 @@ func FromInstant(t time.Time, z Zone) (DateTime, error) {
 
 // Now returns the present moment expressed in zone z, with every component known.
 //
-// It is the only function in this package that reads the system clock, and the
-// only ambient dependency in it at all — LoadZone refuses "Local" for the same
-// reason this one is worth thinking about before reaching for. Code whose
-// behaviour at a boundary matters, a pay period or a billing cut-off, should hold
-// its own clock and call FromInstant, so that the boundary can be tested.
+// It is the only function in this package that reads the system clock. Code that
+// needs the moment supplied rather than taken can pass its own to FromInstant.
 //
-// It errors on the zero Zone, there being no components to read without one.
+// It errors on the zero Zone.
 //
 // To keep only today's date:
 //
@@ -195,13 +189,13 @@ func Now(z Zone) (DateTime, error) {
 
 // daysInMonth returns the length of month m. With the year unknown, February
 // returns 29, since a leap year cannot be ruled out.
-func daysInMonth(m time.Month, y int, yearKnown bool) int {
+func daysInMonth(m Month, y int, yearKnown bool) int {
 	switch m {
-	case time.January, time.March, time.May, time.July, time.August, time.October, time.December:
+	case January, March, May, July, August, October, December:
 		return 31
-	case time.April, time.June, time.September, time.November:
+	case April, June, September, November:
 		return 30
-	case time.February:
+	case February:
 		if !yearKnown {
 			return 29 // 29 is possible in some year; 30 never is
 		}
@@ -210,7 +204,10 @@ func daysInMonth(m time.Month, y int, yearKnown bool) int {
 		}
 		return 28
 	}
-	return 0 // caller has already rejected out-of-range months
+	// Unreachable: validate checks the month is 1-12 before asking, and the
+	// arithmetic only ever asks about a month it computed. Returning zero rather
+	// than panicking keeps a future caller that forgets from crashing on data.
+	return 0
 }
 
 // validate rejects what is impossible given what is known.
@@ -244,8 +241,8 @@ func (d DateTime) validate() error {
 
 	// Cross-component checks only where both sides are known.
 	if has(FieldDay) && has(FieldMonth) {
-		if max := daysInMonth(time.Month(d.m), d.y, has(FieldYear)); d.d > max {
-			return fmt.Errorf("datetime: %s has no day %d", time.Month(d.m), d.d)
+		if max := daysInMonth(Month(d.m), d.y, has(FieldYear)); d.d > max {
+			return fmt.Errorf("datetime: %s has no day %d", Month(d.m), d.d)
 		}
 	}
 
@@ -284,7 +281,7 @@ func (d DateTime) spansNothing() bool {
 		hi[3] = 999999999
 	}
 
-	first := resolve(d.y, time.Month(d.m), d.d, lo[0], lo[1], lo[2], lo[3], d.zone.loc)
-	last := resolve(d.y, time.Month(d.m), d.d, hi[0], hi[1], hi[2], hi[3], d.zone.loc)
+	first := resolve(d.y, Month(d.m), d.d, lo[0], lo[1], lo[2], lo[3], d.zone.loc)
+	last := resolve(d.y, Month(d.m), d.d, hi[0], hi[1], hi[2], hi[3], d.zone.loc)
 	return len(first) == 0 && len(last) == 0
 }

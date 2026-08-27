@@ -7,6 +7,56 @@ import (
 	"testing"
 )
 
+// TestJSONRefusesMalformedInput covers the failures on the way in. Both types
+// accept two encodings — the canonical string and the flat object — so each has
+// two decodes that can fail, plus whatever the value itself turns out to be.
+func TestJSONRefusesMalformedInput(t *testing.T) {
+	tests := []struct {
+		name string
+		in   string
+		into func() interface{ UnmarshalJSON([]byte) error }
+	}{
+		{
+			name: "DateTime from an unterminated string",
+			in:   `"2026-08-28`,
+			into: func() interface{ UnmarshalJSON([]byte) error } { return new(DateTime) },
+		},
+		{
+			name: "DateTime from a string the grammar refuses",
+			in:   `"Fall TBD"`,
+			into: func() interface{ UnmarshalJSON([]byte) error } { return new(DateTime) },
+		},
+		{
+			name: "DateTime from an object with a field of the wrong type",
+			in:   `{"year": "twenty twenty six"}`,
+			into: func() interface{ UnmarshalJSON([]byte) error } { return new(DateTime) },
+		},
+		{
+			name: "Range from an unterminated string",
+			in:   `"2026-08-28T14:00`,
+			into: func() interface{ UnmarshalJSON([]byte) error } { return new(Range) },
+		},
+		{
+			name: "Range from a string the grammar refuses",
+			in:   `"Fall TBD"`,
+			into: func() interface{ UnmarshalJSON([]byte) error } { return new(Range) },
+		},
+		{
+			name: "Range from an object with a field of the wrong type",
+			in:   `{"start": 7}`,
+			into: func() interface{ UnmarshalJSON([]byte) error } { return new(Range) },
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := tc.into().UnmarshalJSON([]byte(tc.in)); err == nil {
+				t.Errorf("UnmarshalJSON accepted %s", tc.in)
+			}
+		})
+	}
+}
+
 // TestDateTimeJSONShape pins the wire format itself, since it is the contract
 // other systems are written against.
 func TestDateTimeJSONShape(t *testing.T) {

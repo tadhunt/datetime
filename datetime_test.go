@@ -33,6 +33,17 @@ func mustFromInstant(t *testing.T, tm time.Time, z Zone) DateTime {
 	return d
 }
 
+// mustWall is Wall for fixtures known to be real wall times, where checking the
+// error at every call would only obscure the assertion being made.
+func mustWall(t *testing.T, y int, m Month, d, hh, mm, ss, ns int, z Zone) DateTime {
+	t.Helper()
+	out, err := Wall(y, m, d, hh, mm, ss, ns, z)
+	if err != nil {
+		t.Fatalf("Wall: %v", err)
+	}
+	return out
+}
+
 func TestZeroValueKnowsNothing(t *testing.T) {
 	for _, d := range []DateTime{{}, Unknown()} {
 		if !d.IsZero() {
@@ -81,6 +92,89 @@ func TestLoadZone(t *testing.T) {
 	})
 }
 
+// TestWeekday covers the accessor that exists so nobody has to invent a noon to
+// ask what day of the week a date is.
+//
+// The bulk of it is a property against the standard library: for every date in a
+// long stretch, the answer has to match what time.Time reports for the same
+// calendar date. That checks the epoch offset and the arithmetic together, over
+// leap years, century boundaries and the whole weekday cycle, without a table of
+// hand-computed answers to get wrong.
+func TestWeekday(t *testing.T) {
+	den := mustZone(t, "America/Denver")
+
+	t.Run("agrees with time.Time across a long stretch", func(t *testing.T) {
+		at := time.Date(1995, time.January, 1, 0, 0, 0, 0, time.UTC)
+		stop := time.Date(2045, time.January, 1, 0, 0, 0, 0, time.UTC)
+		for ; at.Before(stop); at = at.AddDate(0, 0, 1) {
+			d, err := Day(at.Year(), Month(at.Month()), at.Day(), den)
+			if err != nil {
+				t.Fatalf("Day: %v", err)
+			}
+			got, ok := d.Weekday()
+			if !ok {
+				t.Fatalf("%s: Weekday reports the date unknown", d)
+			}
+			if want := Weekday(at.Weekday()); got != want {
+				t.Fatalf("%s: Weekday() = %s, want %s", d, got, want)
+			}
+		}
+	})
+
+	// The two dates the pay-period settings turn on, stated outright.
+	t.Run("named days", func(t *testing.T) {
+		for _, tc := range []struct {
+			y    int
+			m    Month
+			d    int
+			want Weekday
+		}{
+			{2026, February, 8, Sunday},
+			{2026, February, 9, Monday},
+			{1970, January, 1, Thursday},
+			{2000, January, 1, Saturday},
+			{2000, February, 29, Tuesday},
+		} {
+			d, err := Day(tc.y, tc.m, tc.d, den)
+			if err != nil {
+				t.Fatalf("Day: %v", err)
+			}
+			if got, _ := d.Weekday(); got != tc.want {
+				t.Errorf("%s: Weekday() = %s, want %s", d, got, tc.want)
+			}
+		}
+	})
+
+	// The point of the accessor: neither a zone nor a clock is needed, and the
+	// year is, since the same date falls on different days in different years.
+	t.Run("what it does and does not need", func(t *testing.T) {
+		bare, err := New(Parts{Year: ptr(2026), Month: ptr(2), Day: ptr(8)})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		if got, ok := bare.Weekday(); !ok || got != Sunday {
+			t.Errorf("Weekday() = %s, %v on a zoneless, clockless date; want Sunday, true", got, ok)
+		}
+
+		// The same date a year on is a different day, so the year cannot be spare.
+		yearless, err := New(Parts{Month: ptr(2), Day: ptr(8), Zone: den})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		if _, ok := yearless.Weekday(); ok {
+			t.Error("Weekday answered without a year; 2026-02-08 is a Sunday and 2027-02-08 is not")
+		}
+
+		month, err := YearMonth(2026, February, den)
+		if err != nil {
+			t.Fatalf("YearMonth: %v", err)
+		}
+		if _, ok := month.Weekday(); ok {
+			t.Error("Weekday answered for a month with no day")
+		}
+	})
+}
+
 func TestValidation(t *testing.T) {
 	den := mustZone(t, "America/Denver")
 
@@ -94,6 +188,7 @@ func TestValidation(t *testing.T) {
 		{"day 32", Parts{Year: ptr(2025), Month: ptr(1), Day: ptr(32)}, "day 32"},
 		{"hour 24", Parts{Hour: ptr(24)}, "hour 24"},
 		{"minute 60", Parts{Minute: ptr(60)}, "minute 60"},
+		{"second 60", Parts{Second: ptr(60)}, "second 60"},
 		{"nanosecond too big", Parts{Nsec: ptr(1000000000)}, "nanosecond"},
 
 		// Cross-component: impossible whatever the year.
@@ -135,7 +230,7 @@ func TestWallRejectsGapAcceptsFold(t *testing.T) {
 	den := mustZone(t, "America/Denver")
 
 	// Spring forward: 02:30 never occurred, so the value is impossible.
-	if _, err := Wall(2025, time.March, 9, 2, 30, 0, 0, den); err == nil {
+	if _, err := Wall(2025, March, 9, 2, 30, 0, 0, den); err == nil {
 		t.Errorf("Wall accepted 2025-03-09 02:30 in Denver, which does not exist")
 	} else if !strings.Contains(err.Error(), "does not exist") {
 		t.Errorf("gap error = %q, want it to say the time does not exist", err)
@@ -143,14 +238,14 @@ func TestWallRejectsGapAcceptsFold(t *testing.T) {
 
 	// The adjacent real times are fine.
 	for _, hhmm := range [][2]int{{1, 30}, {3, 30}} {
-		if _, err := Wall(2025, time.March, 9, hhmm[0], hhmm[1], 0, 0, den); err != nil {
+		if _, err := Wall(2025, March, 9, hhmm[0], hhmm[1], 0, 0, den); err != nil {
 			t.Errorf("Wall rejected real time %02d:%02d: %v", hhmm[0], hhmm[1], err)
 		}
 	}
 
 	// Fall back: 01:30 occurred twice. Both are real, so the value is valid and
 	// Instant picks the earlier.
-	d, err := Wall(2025, time.November, 2, 1, 30, 0, 0, den)
+	d, err := Wall(2025, November, 2, 1, 30, 0, 0, den)
 	if err != nil {
 		t.Fatalf("Wall rejected 2025-11-02 01:30, which occurs twice: %v", err)
 	}
@@ -167,7 +262,7 @@ func TestWallRejectsGapAcceptsFold(t *testing.T) {
 func TestInstantNamesWhatIsMissing(t *testing.T) {
 	den := mustZone(t, "America/Denver")
 
-	d, err := Day(2025, time.April, 23, den)
+	d, err := Day(2025, April, 23, den)
 	if err != nil {
 		t.Fatalf("Day: %v", err)
 	}
@@ -251,7 +346,7 @@ func TestOnlyIsIntersection(t *testing.T) {
 		// Equal compares every component, so a narrowed value must zero what it
 		// dropped or it will not compare equal to one built without it.
 		narrowed := full.Only(FieldsDate | FieldZone)
-		built, err := Day(2025, time.June, 15, den)
+		built, err := Day(2025, June, 15, den)
 		if err != nil {
 			t.Fatalf("Day: %v", err)
 		}
@@ -265,7 +360,7 @@ func TestWith(t *testing.T) {
 	den := mustZone(t, "America/Denver")
 	syd := mustZone(t, "Australia/Sydney")
 
-	date, err := Day(2025, time.April, 23, den)
+	date, err := Day(2025, April, 23, den)
 	if err != nil {
 		t.Fatalf("Day: %v", err)
 	}
@@ -284,8 +379,25 @@ func TestWith(t *testing.T) {
 		}
 	})
 
+	// The mirror of the case above: the zone arrives from the other side. Every
+	// other subtest merges into a value that already has one, so this is the
+	// branch that actually adopts it.
+	t.Run("takes a zone from the side that has one", func(t *testing.T) {
+		got, err := clock.With(date)
+		if err != nil {
+			t.Fatalf("With: %v", err)
+		}
+		z, ok := got.Zone()
+		if !ok {
+			t.Fatalf("Zone() reports none after merging with a zoned value")
+		}
+		if !z.Equal(den) {
+			t.Errorf("Zone() = %s, want %s", z, den)
+		}
+	})
+
 	t.Run("errors on a conflicting component", func(t *testing.T) {
-		other, err := Day(2025, time.April, 24, den)
+		other, err := Day(2025, April, 24, den)
 		if err != nil {
 			t.Fatalf("Day: %v", err)
 		}
@@ -295,7 +407,7 @@ func TestWith(t *testing.T) {
 	})
 
 	t.Run("errors on a conflicting zone", func(t *testing.T) {
-		elsewhere, err := Day(2025, time.April, 23, syd)
+		elsewhere, err := Day(2025, April, 23, syd)
 		if err != nil {
 			t.Fatalf("Day: %v", err)
 		}
@@ -309,7 +421,7 @@ func TestWith(t *testing.T) {
 	})
 
 	t.Run("agreeing components are not a conflict", func(t *testing.T) {
-		same, err := Day(2025, time.April, 23, den)
+		same, err := Day(2025, April, 23, den)
 		if err != nil {
 			t.Fatalf("Day: %v", err)
 		}
@@ -319,7 +431,7 @@ func TestWith(t *testing.T) {
 	})
 
 	t.Run("narrow-first makes one side win without error", func(t *testing.T) {
-		other, err := Day(2025, time.April, 24, syd)
+		other, err := Day(2025, April, 24, syd)
 		if err != nil {
 			t.Fatalf("Day: %v", err)
 		}
@@ -439,11 +551,11 @@ func TestEqualNotPointerEquality(t *testing.T) {
 		t.Skip("this tzdata memoizes locations; the hazard Equal guards against is absent here")
 	}
 
-	da, err := Day(2025, time.April, 23, a)
+	da, err := Day(2025, April, 23, a)
 	if err != nil {
 		t.Fatalf("Day: %v", err)
 	}
-	db, err := Day(2025, time.April, 23, b)
+	db, err := Day(2025, April, 23, b)
 	if err != nil {
 		t.Fatalf("Day: %v", err)
 	}

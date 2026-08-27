@@ -284,6 +284,53 @@ normalizes once, so January 31 plus one month twice is April 3 while plus two
 months at once is March 31. Clamping is non-associative in the same way — March 28
 against March 31 — which is a property of calendars, not of a choice made here.
 
+### Where the operations change footing
+
+The `Add` family is not all one thing. **Days and up move the calendar; hours and
+down move through time.** One day after noon is noon; two hours after 01:30 on a
+spring-forward day in America/Denver is 04:30, the clock having moved three while
+two hours passed.
+
+The line falls where a unit stops being a fixed quantity of time. An hour is one.
+A day is not — it is 23 or 25 hours at a transition — so "one day later" can only
+mean a calendar position, while "one hour later" can only mean an hour of time.
+Reading it the other way produces the absurdity that `AddHours(24)` adds 23 hours,
+which is what a uniformly civil `Add` family did here before this was noticed.
+
+It is the same line `Range` draws between its calendar accessors and `Elapsed`,
+and having the two halves of the package disagree about where the boundary sits
+was the argument that settled it.
+
+`java.time` puts it in the same place and says so in both directions. `plusHours`:
+*"This operates on the instant time-line, such that adding one hour will always be
+a duration of one hour later… Note that this is a different approach to that used
+by days, months and years."* `plusDays` says the converse. Run against OpenJDK 25:
+
+```
+2025-03-08T12:00 plusDays(1)   -> 2025-03-09T12:00-06:00   elapsed PT23H
+2025-03-08T12:00 plusHours(24) -> 2025-03-09T13:00-06:00   elapsed PT24H
+2025-03-09T01:30 plusHours(2)  -> 2025-03-09T04:30-06:00   elapsed PT2H
+```
+
+Three consequences worth stating.
+
+**Without a zone the two coincide**, no transition being possible, so the clock
+operations take the field path there. That keeps them working on values no instant
+can be taken from.
+
+**Partial precision is not disqualifying.** An hour-precision value crossing a
+whole-hour transition maps one hour onto one hour: `2025-03-09T01` plus two hours
+is `2025-03-09T04`, owing nothing below the hour. Only a transition finer than the
+value's precision refuses, by the check `In` already uses for offsets finer than
+the clock. What matters is the granularity of the transition against the value,
+not whether the clock is complete.
+
+**A fold loses which occurrence it landed on.** The wall time is right — 00:30
+plus two hours is 01:30, as `java.time` agrees — but a `DateTime` carries no
+offset, so the second occurrence of 01:30 is stored as 01:30 and `Instant` reads
+it back as the first. `FromInstant` documents the same lossiness, and it is the
+price of storing civil fields rather than an instant.
+
 ### What each operation requires
 
 `AddX` requires component X and every coarser component, because that is what a
@@ -309,6 +356,140 @@ fourteen minutes and forty-four seconds would land on a second it has no field
 for. `In` reports the same condition when two zones' offsets differ more finely
 than the clock, and the message is the same. Historical LMT transitions supply
 real examples, so this is reachable rather than theoretical.
+
+## Measuring a span, and the two things "how long" can mean
+
+A `Range` can be asked how far apart its ends are, and the answers divide on a
+line that is not arbitrary: **a month is not a quantity of time.** Thirty days is
+one month or it is not, depending which month, and no count of nanoseconds knows
+which. Years and months therefore have to be counted against a calendar, and
+cannot be carried by a `Duration` at all.
+
+Days sit on the calendar side too. A day is not a fixed quantity of time either —
+a spring-forward day is 23 hours long and its clock never shows 02:00 at all —
+but day boundaries are calendar facts, and days are what pay periods and billing
+cycles are made of. Hours and everything below go to `Duration`, which reports
+them exactly and with the remainder a whole count would discard.
+
+Leap seconds never enter any of this, because the type cannot hold one: `validate`
+caps seconds at 59, Go's `time` does not model them, and `Elapsed` goes through
+POSIX seconds, which elide them by construction.
+
+That leaves two questions on the calendar and one off it, and no answer
+substitutes for another:
+
+```
+2026-01-01 .. 2026-02-15    Days()  = 45          how many whole days
+                            Parts() = "1mo 14d"   how it is composed
+```
+
+`Days` and `Parts().Days` are different numbers whenever the span passes a month,
+because January's 31 days were spent buying the month and cannot appear in both.
+There are tests asserting they *disagree*, so that a later simplification of one
+into the other fails.
+
+### Why zones are resolved before anything is subtracted
+
+The ends are put on one calendar first, converting the end into the start's zone.
+Without that, one instant written two ways would have a length:
+
+```
+2026-01-01T10:00 US/Mountain .. 2026-01-02T04:00 Australia/Sydney
+```
+
+is the same moment twice, and comparing wall fields answers eighteen hours. It
+would also disagree with `Compare`, which places values chronologically rather
+than by wall clock, so the same two values would sort in an order the length
+contradicts.
+
+Which zone the pair normalizes into is a real choice and it is the start's. It
+matters only near a transition, where converting into the end's zone instead could
+differ by the length of that transition.
+
+This is the only thing zones do to the counting. Once both ends are on one
+calendar, the calendar accessors count positions and `Elapsed` counts time, which
+is why they part company across a transition:
+
+```
+noon .. noon, America/Denver
+Days()    = 1          either way
+Elapsed() = 23h0m0s    across the March transition
+          = 25h0m0s    across the November one
+```
+
+A pay period wants the first: a fortnight has to stay a fortnight and keep landing
+on the same weekday, which is also why `AddDays` is calendar arithmetic. Hours
+worked on a timesheet want the second. Neither is a correction of the other.
+
+A conversion needs a time of day, so two bare dates in different zones have no
+length. That is `In`'s rule and the reason `InAt` exists: which moment of a day
+stands for it decides what date it is elsewhere, and nothing in a bare date says.
+
+### Why both ends must be known to the same precision
+
+```
+2026-01-01T23:00 .. 2026-01-05
+```
+
+is three whole days or four. The end denotes a whole day, and which of the two it
+is depends on a component it does not carry. Reading it as midnight would answer
+by inventing one, which is what `Instant` and `In` refuse to do a few pages up.
+
+The requirement is relational rather than fixed by the accessor. Both ends carry a
+day, which is everything a count of days would seem to want; it is the *other*
+end reaching to the minute that makes the day insufficient. So the error names
+both values and their precisions rather than naming a missing component:
+
+```
+datetime: cannot measure from start 2026-01-01T23:00 America/Denver with minute
+precision to end 2026-01-05 America/Denver with day precision
+```
+
+Equal precision is always enough, and is the ordinary case: two dates are two
+positions on one grid and the distance between them is a single number. Coarser
+than the unit asked for is already refused by the requirement rule — two months
+cannot answer in days.
+
+One case has no precision to name. Two values that reach equally far down and
+still carry different components can only arise from a gap, since components
+running unbroken from the year always leave one value a strict subset of the
+other. There the error reports the gap, which is the component unset while
+something finer is known — the month in `2026-XX-15T10`, not its absent minute,
+that being only where the value stops.
+
+The caller says which reading they meant by narrowing, which needs no new API:
+
+```go
+NewRange(start.Only(FieldsDate|FieldZone), end).Days()
+```
+
+### Why there is a Duration type
+
+`time.Duration` cannot hold what this package can express. It is an int64 of
+nanoseconds and so reaches about 292 years, against a calendar of ten thousand:
+the widest span here is some 3.15e20 nanoseconds, about thirty-four times what
+fits.
+
+Its accessors are the second reason. `Hours`, `Minutes` and `Seconds` return
+`float64`, which carries 53 bits of mantissa and so stops being exact to the
+nanosecond after about 104 days — silently, which is the objection rather than the
+imprecision itself. So the accessors here return a whole count and the remainder
+in nanoseconds, which is exact at every magnitude and leaves the caller to decide
+where any rounding happens.
+
+The differing shape earns its keep twice: a call written against `time.Duration`
+does not compile against this one, so nothing ports across quietly and returns 1
+where it used to return 1.5.
+
+`Nanoseconds` is the single accessor returning a `big.Int`, and the only one that
+needs to — milliseconds and microseconds still fit an int64 across the whole
+range. Erroring there instead would refuse a question the package can answer
+exactly, and how to bound the result is the caller's to decide.
+
+`String` stops at hours, as `time.Duration` does, and that is not an omission: a
+day is not a fixed quantity of time. A calendar year prints as `8760h0m0s` from a
+`Duration` and as `1y` from `RangeParts`, and each is written in the vocabulary of
+what it is.
 
 ## Ordering two clocks when components are unknown
 

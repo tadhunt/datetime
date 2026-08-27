@@ -171,7 +171,7 @@ func TestToExcelIsZoneIndependent(t *testing.T) {
 	var first float64
 	for i, name := range zones {
 		z := mustZone(t, name)
-		d, err := Day(2024, time.January, 1, z)
+		d, err := Day(2024, January, 1, z)
 		if err != nil {
 			t.Fatalf("Day: %v", err)
 		}

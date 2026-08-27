@@ -10,19 +10,46 @@ import (
 
 // Parse reads a single date, time or both from s.
 //
-// The accepted text is defined by grammar.peg at the root of this repository,
-// which is the normative specification and the source the parser is generated
-// from. Everything String emits parses back, since the canonical form is a
-// subset of that one grammar.
+// The text is a date, a time span, or both joined by "|", optionally followed by
+// a zone. Any of these:
 //
-// It errors if s holds a time range; use ParseRange for those.
+//	2026-08-28                       an ISO date, at reduced precision if you like
+//	2026-08                          a month
+//	August 15, 2026                  a month name; the comma is optional
+//	4/23/2025                        a slash date, which needs WithDateOrder
+//	2026-08-28T14:00 America/Denver  the canonical form String emits
+//	T14:00                           a time with no date
+//	August 15, 2026 | 2-4PM          a date and a span, read by ParseRange
+//	2:00PM - 3:30PM                  a span with no date
+//
+// Any component may be unknown, written as X in a fixed-width slot or as the word
+// TBD in the free-form date forms:
+//
+//	2026-XX-28                       the 28th of some month in 2026
+//	October TBD, 2026                some day in October 2026
+//	TBD                              nothing known at all
+//
+// Whatever follows the value is the zone, and the caller's ZoneParser resolves it.
+// The default one takes IANA names such as America/Denver. Abbreviations like EST
+// are a caller's vocabulary rather than this package's, and are supplied through
+// WithZoneParser.
+//
+// Where a form is ambiguous the reading is an option rather than a guess: see
+// WithDateOrder for slash dates, WithMeridiem for an AM or PM on one half of a
+// span, and WithElidedClock for whether "2 PM" means the hour or 14:00:00.0.
+//
+// The forms above summarise grammar.peg at the root of this repository, which is
+// the normative definition and the source this parser is generated from.
+// Everything String emits parses back, the canonical form being a subset of it.
+//
+// It errors if s holds a time range; ParseRange reads those.
 func Parse(s string, opts ...Option) (DateTime, error) {
 	r, err := parseSpec(s, Zone{}, opts...)
 	if err != nil {
 		return DateTime{}, err
 	}
 	if !r.end.IsZero() {
-		return DateTime{}, fmt.Errorf("datetime: %q is a range; use ParseRange", s)
+		return DateTime{}, fmt.Errorf("datetime: %q is a range", s)
 	}
 	return r.start, nil
 }
@@ -35,7 +62,7 @@ func ParseIn(s string, z Zone, opts ...Option) (DateTime, error) {
 		return DateTime{}, err
 	}
 	if !r.end.IsZero() {
-		return DateTime{}, fmt.Errorf("datetime: %q is a range; use ParseRange", s)
+		return DateTime{}, fmt.Errorf("datetime: %q is a range", s)
 	}
 	return r.start, nil
 }
@@ -140,8 +167,8 @@ func dateFrom(d *parser.Date, cfg *config) (DateTime, bool, error) {
 	if d.Slash {
 		if !cfg.dateOrderSet {
 			return DateTime{}, false, fmt.Errorf(
-				"datetime: a slash-separated date is ambiguous; pass WithDateOrder(MonthFirst) " +
-					"or WithDateOrder(DayFirst) to say which field is the month")
+				"datetime: a slash-separated date does not say which of its leading " +
+					"fields is the month")
 		}
 		if cfg.dateOrder == MonthFirst {
 			p.Month, p.Day = d.First, d.Second

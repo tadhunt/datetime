@@ -13,13 +13,11 @@ import (
 // so a non-zero Zone always names a real zone, never a fixed offset and never
 // the host's ambient zone.
 //
-// It is deliberately not comparable: == and != are compile errors. Use Equal to
-// compare two zones, and IsZero to test for the unknown one. == would compare
-// the resolved *time.Location alongside the name, which is not the identity —
-// see DateTime.Equal.
+// It is not comparable: == and != are compile errors. Use Equal to compare two
+// zones, and IsZero to test for the unknown one. DateTime, Range and Parts are
+// not comparable either, holding a Zone directly or otherwise.
 //
-// This is the one type in the package that says so itself. DateTime, Range and
-// Parts are not comparable because they hold a Zone, directly or otherwise.
+// See DESIGN-NOTES.md for why.
 type Zone struct {
 	_    [0]func() // == is a compile error here and wherever a Zone is held; use Equal
 	name string

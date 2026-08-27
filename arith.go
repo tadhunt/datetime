@@ -5,12 +5,20 @@ import (
 	"time"
 )
 
-// Calendar arithmetic.
+// Arithmetic, which changes footing at the day.
 //
-// Every operation here moves civil fields, not instants. Fourteen days after
-// March 1 is March 15 whether or not a daylight-saving transition falls between
-// them, which going through instants and adding 14×24h would get wrong twice a
-// year. For elapsed physical time, see Instant.
+// Days and up move the calendar. Fourteen days after March 1 is March 15 whether
+// or not a transition falls between them, and one day after noon is noon; going
+// through instants and adding 14×24h would get both wrong twice a year.
+//
+// Hours and down move through time. Adding an hour adds an hour, so 01:30 plus
+// two hours across a spring-forward in America/Denver is 04:30 — the clock moved
+// three while two hours passed.
+//
+// The line falls where a unit stops being a fixed quantity of time. An hour is
+// one; a day is not, being 23 or 25 hours at a transition. It is the same line
+// Range draws between its calendar accessors and Elapsed, and the same one
+// java.time draws between plusDays and plusHours.
 //
 // WHAT EACH OPERATION REQUIRES
 //
@@ -26,23 +34,25 @@ import (
 //	AddSeconds      ...and second
 //	AddNanoseconds  ...and nanosecond
 //
-// A zone is never required. Where there is one it is not used to compute the
-// fields — that is the civil rule above — only to resolve them afterwards, since
-// the zone is the only thing that knows a transition happened. The same fields
-// and the same arithmetic can therefore give different answers with a zone and
-// without, and that is correct rather than an inconsistency.
+// A zone is never required. Without one no transition can exist, so moving the
+// fields and moving through time are the same operation and the clock units take
+// the field path. That also keeps them available to values no instant can be
+// taken from.
 //
 // WHAT THEY DO WITH A RESULT THE CALENDAR OR THE ZONE DISTURBS
 //
-// Two cases arise, and neither is an error. The caller asked for "one month on"
-// or "one day on"; they did not assert a date that cannot exist, which is what
-// Wall refuses and what DESIGN-NOTES.md is about.
+// Two cases arise for the calendar operations, and neither is an error. The
+// caller asked for "one month on" or "one day on"; they did not assert a date
+// that cannot exist, which is what Wall refuses and what DESIGN-NOTES.md is about.
 //
 //   - A day past the end of the target month clamps to the last day of it.
 //     January 31 plus one month is February 28, or 29 in a leap year.
 //   - A wall time the clocks skipped resolves with the offset in force before the
 //     transition, which lands the value later by the length of the gap. 02:30 on
 //     a spring-forward day in America/Denver becomes 03:30.
+//
+// The clock operations meet neither, moving through time rather than onto a wall
+// time that might not exist.
 //
 // Both match java.time, .NET, Temporal, Joda-Time and chrono; see DESIGN-NOTES.md
 // for the comparison and for why Go's own AddDate does neither.
@@ -121,44 +131,100 @@ func (d DateTime) AddDays(n int) (DateTime, error) {
 	return d.shift(int64(n), 0)
 }
 
-// AddHours returns d moved by n hours on the wall clock, carrying into the date.
-// It requires the whole date and the hour.
+// AddHours returns d moved by n hours of elapsed time. It requires the whole date
+// and the hour.
 //
-// The hours are wall-clock hours, so crossing a spring-forward transition moves
-// the clock by n and the elapsed time by more or less than n. Both readings are
-// legitimate and they are different questions; this is the calendar one.
+// It moves through time, not across the fields: across a spring-forward
+// transition in America/Denver, 01:30 plus two hours is 04:30, the clock having
+// moved three while two hours passed. AddDays and up move the calendar instead.
 func (d DateTime) AddHours(n int) (DateTime, error) {
-	if err := d.requireThrough(FieldHour, "add hours"); err != nil {
-		return DateTime{}, err
-	}
-	return d.shift(int64(n/24), int64(n%24)*int64(time.Hour))
+	return d.addElapsed(FieldHour, "add hours", int64(n), 3600, 0)
 }
 
-// AddMinutes returns d moved by n minutes, carrying into the hour and the date.
-// It requires the whole date, the hour and the minute.
+// AddMinutes returns d moved by n minutes of elapsed time. It requires the whole
+// date, the hour and the minute.
 func (d DateTime) AddMinutes(n int) (DateTime, error) {
-	if err := d.requireThrough(FieldMinute, "add minutes"); err != nil {
-		return DateTime{}, err
-	}
-	return d.shift(int64(n/1440), int64(n%1440)*int64(time.Minute))
+	return d.addElapsed(FieldMinute, "add minutes", int64(n), 60, 0)
 }
 
-// AddSeconds returns d moved by n seconds, carrying upward. It requires the whole
+// AddSeconds returns d moved by n seconds of elapsed time. It requires the whole
 // date and the clock down to the second.
 func (d DateTime) AddSeconds(n int) (DateTime, error) {
-	if err := d.requireThrough(FieldSecond, "add seconds"); err != nil {
-		return DateTime{}, err
-	}
-	return d.shift(int64(n/86400), int64(n%86400)*int64(time.Second))
+	return d.addElapsed(FieldSecond, "add seconds", int64(n), 1, 0)
 }
 
-// AddNanoseconds returns d moved by n nanoseconds, carrying upward. It requires
+// AddNanoseconds returns d moved by n nanoseconds of elapsed time. It requires
 // every date and clock component, the nanosecond being the finest there is.
 func (d DateTime) AddNanoseconds(n int) (DateTime, error) {
-	if err := d.requireThrough(FieldNanosecond, "add nanoseconds"); err != nil {
+	return d.addElapsed(FieldNanosecond, "add nanoseconds", int64(n)/int64(time.Second),
+		1, int64(n)%int64(time.Second))
+}
+
+// addElapsed moves d by n units of secondsPerUnit seconds, plus nsec nanoseconds,
+// through time rather than across the fields.
+//
+// Where d has no zone the two are the same operation — nothing can shift the
+// offset, so a second of clock is a second of time — and the field arithmetic
+// runs, which also keeps the operation available to values no instant can be
+// taken from.
+func (d DateTime) addElapsed(unit Fields, op string, n, secondsPerUnit, nsec int64) (DateTime, error) {
+	if err := d.requireThrough(unit, op); err != nil {
 		return DateTime{}, err
 	}
-	return d.shift(int64(n)/nsPerDay, int64(n)%nsPerDay)
+
+	// The whole calendar spans under 3.2e11 seconds, so a count past that leaves
+	// it whatever the endpoints are, and stopping here keeps the multiplication
+	// below from overflowing.
+	const maxSpanSeconds = 400_000_000_000
+	if n > maxSpanSeconds/secondsPerUnit || n < -maxSpanSeconds/secondsPerUnit {
+		return DateTime{}, errYearRange
+	}
+	sec := n * secondsPerUnit
+
+	if d.fields&FieldZone == 0 {
+		// Both halves of the split truncate toward zero, so they carry the same
+		// sign and shift's floorDiv is the one place any flooring happens. Taking
+		// the days with floorDiv and the remainder with %, which round opposite
+		// ways, borrows a day the remainder never repays.
+		return d.shift(sec/86400, (sec%86400)*int64(time.Second)+nsec)
+	}
+
+	// A clock with a hole in it names no span to move: the components below the
+	// hole are known while the ones above are not, so there is no moment to place.
+	// In refuses the same value for the same reason.
+	prefix, ok := d.clockPrefix()
+	if !ok {
+		return DateTime{}, fmt.Errorf("datetime: cannot %s to %s: a known component sits below "+
+			"an unknown one", op, d)
+	}
+
+	// The value denotes a span; its earliest moment stands for it, which is the
+	// same choice Instant makes at a fold and intervalStart makes for Compare.
+	//
+	// Not time.Time.Add, which takes a time.Duration and so tops out around 292
+	// years, well short of what n can move a value across this calendar. Unix
+	// seconds are the widest linear count time.Time exports. They are negative
+	// before 1970 while Nanosecond never is, so the two are handed to time.Unix
+	// together rather than combined here.
+	at := d.intervalStart()
+	moved := time.Unix(at.Unix()+sec, int64(at.Nanosecond())+nsec).In(d.zone.loc)
+
+	out := d
+	out.y, out.m, out.d = moved.Year(), int(moved.Month()), moved.Day()
+	out.hh, out.mm, out.ss, out.ns = moved.Hour(), moved.Minute(), moved.Second(), moved.Nanosecond()
+
+	// A transition finer than what d carries would land it on a component it has
+	// no field for: an hour-precision value moved across a half-hour shift owes a
+	// half hour it cannot write. In reports the same condition converting between
+	// zones whose offsets differ more finely than the clock.
+	rest := [4]int{out.hh, out.mm, out.ss, out.ns}
+	for i := prefix; i < 4; i++ {
+		if rest[i] != 0 {
+			return DateTime{}, fmt.Errorf("datetime: cannot %s to %s: a transition between them is "+
+				"finer than the value's precision", op, d)
+		}
+	}
+	return out.Only(d.fields).resolved()
 }
 
 // errYearRange is shared by every operation that can walk off the calendar. The
@@ -169,20 +235,27 @@ var errYearRange = fmt.Errorf("datetime: the result is outside the year range 0-
 // requireThrough reports whether d carries f and every coarser component, naming
 // what is missing in the same shape Instant uses.
 func (d DateTime) requireThrough(f Fields, op string) error {
-	var need Fields
+	if missing := d.Missing(fieldsThrough(f)); missing != 0 {
+		return fmt.Errorf("datetime: cannot %s: %s unknown", op, missing)
+	}
+	return nil
+}
+
+// fieldsThrough is the set holding f and every coarser component: the components
+// an operation on f needs in order to have somewhere to carry. The zone is never
+// among them, arithmetic being civil.
+func fieldsThrough(f Fields) Fields {
+	var out Fields
 	for _, fn := range fieldNames {
 		if fn.field == FieldZone {
-			break // the zone is never required by arithmetic
+			break
 		}
-		need |= fn.field
+		out |= fn.field
 		if fn.field == f {
 			break
 		}
 	}
-	if missing := d.Missing(need); missing != 0 {
-		return fmt.Errorf("datetime: cannot %s: %s unknown", op, missing)
-	}
-	return nil
+	return out
 }
 
 // shift moves d by whole days and by a sub-day amount, carrying between the two.
@@ -223,7 +296,7 @@ func (d DateTime) onDate(y, m, day int) (DateTime, error) {
 	out := d
 	out.y, out.m = y, m
 	if out.fields&(FieldMonth|FieldDay) == FieldMonth|FieldDay {
-		if last := daysInMonth(time.Month(m), y, out.fields&FieldYear != 0); day > last {
+		if last := daysInMonth(Month(m), y, out.fields&FieldYear != 0); day > last {
 			day = last
 		}
 	}

@@ -3,7 +3,6 @@ package datetime
 import (
 	"strings"
 	"testing"
-	"time"
 )
 
 // TestAccessorsReportEveryComponent walks all eight accessors on a fully
@@ -11,7 +10,7 @@ import (
 // the presence check, which is why reading a component never involves Fields.
 func TestAccessorsReportEveryComponent(t *testing.T) {
 	den := mustZone(t, "America/Denver")
-	full, err := Wall(2026, time.August, 28, 14, 30, 45, 123456789, den)
+	full, err := Wall(2026, August, 28, 14, 30, 45, 123456789, den)
 	if err != nil {
 		t.Fatalf("Wall: %v", err)
 	}
@@ -19,7 +18,7 @@ func TestAccessorsReportEveryComponent(t *testing.T) {
 	if y, ok := full.Year(); !ok || y != 2026 {
 		t.Errorf("Year() = %d, %v; want 2026, true", y, ok)
 	}
-	if m, ok := full.Month(); !ok || m != time.August {
+	if m, ok := full.Month(); !ok || m != August {
 		t.Errorf("Month() = %v, %v; want August, true", m, ok)
 	}
 	if d, ok := full.Day(); !ok || d != 28 {
@@ -64,7 +63,7 @@ func TestAccessorsReportEveryComponent(t *testing.T) {
 
 func TestDateTimeHasAndMissing(t *testing.T) {
 	den := mustZone(t, "America/Denver")
-	d, err := Day(2026, time.August, 28, den)
+	d, err := Day(2026, August, 28, den)
 	if err != nil {
 		t.Fatalf("Day: %v", err)
 	}
@@ -151,7 +150,7 @@ func TestConvertRejectsUnknownDestination(t *testing.T) {
 	den := mustZone(t, "America/Denver")
 	var nowhere Zone
 
-	dated, err := Day(2026, time.August, 28, den)
+	dated, err := Day(2026, August, 28, den)
 	if err != nil {
 		t.Fatalf("Day: %v", err)
 	}
@@ -159,7 +158,7 @@ func TestConvertRejectsUnknownDestination(t *testing.T) {
 		t.Errorf("InAt succeeded with an unknown destination zone")
 	}
 
-	timed, err := Wall(2026, time.August, 28, 14, 0, 0, 0, den)
+	timed, err := Wall(2026, August, 28, 14, 0, 0, 0, den)
 	if err != nil {
 		t.Fatalf("Wall: %v", err)
 	}
@@ -186,7 +185,7 @@ func TestConvertNamesMissingFields(t *testing.T) {
 		t.Errorf("error %q does not name the missing zone", err)
 	}
 
-	noDay, err := YearMonth(2026, time.August, den)
+	noDay, err := YearMonth(2026, August, den)
 	if err != nil {
 		t.Fatalf("YearMonth: %v", err)
 	}
@@ -204,23 +203,23 @@ func TestConvertNamesMissingFields(t *testing.T) {
 // them through inputs that happen to be invalid for other reasons.
 func TestDaysInMonth(t *testing.T) {
 	tests := []struct {
-		m         time.Month
+		m         Month
 		y         int
 		yearKnown bool
 		want      int
 	}{
-		{time.January, 2025, true, 31},
-		{time.February, 2025, true, 28},
-		{time.February, 2024, true, 29},
-		{time.February, 1900, true, 28}, // divisible by 100, not 400
-		{time.February, 2000, true, 29}, // divisible by 400
-		{time.February, 0, false, 29},   // year unknown: 29 cannot be ruled out
-		{time.March, 2025, true, 31},
-		{time.April, 2025, true, 30},
-		{time.June, 2025, true, 30},
-		{time.September, 2025, true, 30},
-		{time.November, 2025, true, 30},
-		{time.December, 2025, true, 31},
+		{January, 2025, true, 31},
+		{February, 2025, true, 28},
+		{February, 2024, true, 29},
+		{February, 1900, true, 28}, // divisible by 100, not 400
+		{February, 2000, true, 29}, // divisible by 400
+		{February, 0, false, 29},   // year unknown: 29 cannot be ruled out
+		{March, 2025, true, 31},
+		{April, 2025, true, 30},
+		{June, 2025, true, 30},
+		{September, 2025, true, 30},
+		{November, 2025, true, 30},
+		{December, 2025, true, 31},
 	}
 	for _, tc := range tests {
 		if got := daysInMonth(tc.m, tc.y, tc.yearKnown); got != tc.want {

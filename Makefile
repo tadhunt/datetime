@@ -35,6 +35,11 @@ cover:
 	@echo
 	@echo "=== untested functions ==="
 	@go tool cover -func=cover.out | awk '$$3 == "0.0%"' || true
+	@# Partially covered functions are where the untested paths hide once every
+	@# function is called by something. A refusal that no test provokes reads as
+	@# covered in the total and is not.
+	@echo "=== partially covered functions ==="
+	@go tool cover -func=cover.out | awk '$$1 != "total:" && $$3 != "0.0%" && $$3 != "100.0%"' || true
 	@echo "=== total, generated parser excluded ==="
 	@go tool cover -func=cover.out | tail -1
 

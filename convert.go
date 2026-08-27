@@ -1,9 +1,6 @@
 package datetime
 
-import (
-	"fmt"
-	"time"
-)
+import "fmt"
 
 // TimeOfDay is an assumed wall-clock time, supplied by the caller to InAt.
 type TimeOfDay struct {
@@ -47,12 +44,12 @@ func (d DateTime) In(dest Zone) (DateTime, error) {
 		return DateTime{}, fmt.Errorf("datetime: cannot convert: %s unknown", missing)
 	}
 	if d.fields&FieldHour == 0 {
-		return DateTime{}, fmt.Errorf("datetime: %s has no time of day; use InAt with an assumed time", d)
+		return DateTime{}, fmt.Errorf("datetime: %s has no time of day", d)
 	}
 	n, ok := d.clockPrefix()
 	if !ok {
-		return DateTime{}, fmt.Errorf("datetime: %s has a gap in its clock; only hour, hour:minute, "+
-			"hour:minute:second and a full clock can be converted", d)
+		return DateTime{}, fmt.Errorf("datetime: %s has a gap in its clock: a known component "+
+			"sits below an unknown one", d)
 	}
 	if dest.IsZero() {
 		return DateTime{}, fmt.Errorf("datetime: cannot convert to an unknown zone")
@@ -66,7 +63,7 @@ func (d DateTime) In(dest Zone) (DateTime, error) {
 
 	// The unknown tail is already zero, which serves to obtain an instant; the
 	// result is narrowed back to d's fields below.
-	got := resolve(d.y, time.Month(d.m), d.d, d.hh, d.mm, d.ss, d.ns, d.zone.loc)
+	got := resolve(d.y, Month(d.m), d.d, d.hh, d.mm, d.ss, d.ns, d.zone.loc)
 	if len(got) == 0 {
 		return DateTime{}, fmt.Errorf("datetime: %s does not exist in %s", d, d.zone.name)
 	}
@@ -121,7 +118,7 @@ func (d DateTime) InAt(dest Zone, anchor TimeOfDay) (DateTime, error) {
 		return DateTime{}, fmt.Errorf("datetime: cannot convert: %s unknown", missing)
 	}
 	if d.fields&FieldsClock != 0 {
-		return DateTime{}, fmt.Errorf("datetime: %s already has a time of day; use In", d)
+		return DateTime{}, fmt.Errorf("datetime: %s already has a time of day", d)
 	}
 	if dest.IsZero() {
 		return DateTime{}, fmt.Errorf("datetime: cannot convert to an unknown zone")
@@ -131,7 +128,7 @@ func (d DateTime) InAt(dest Zone, anchor TimeOfDay) (DateTime, error) {
 		return d, nil
 	}
 
-	got := resolve(d.y, time.Month(d.m), d.d,
+	got := resolve(d.y, Month(d.m), d.d,
 		anchor.Hour, anchor.Minute, anchor.Second, anchor.Nanosecond, d.zone.loc)
 	if len(got) == 0 {
 		return DateTime{}, fmt.Errorf("datetime: the anchor %02d:%02d:%02d does not exist in %s on %s",

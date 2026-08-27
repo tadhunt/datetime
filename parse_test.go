@@ -1,6 +1,7 @@
 package datetime
 
 import (
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -139,6 +140,238 @@ func TestObservedFormats(t *testing.T) {
 	}
 }
 
+// TestParseInRefusesARange covers the promise ParseIn shares with Parse: it
+// returns one value, so text holding a span is an error rather than a truncation.
+// ParseIn has its own copy of that check, and its own way to get it wrong.
+func TestParseInRefusesARange(t *testing.T) {
+	den := mustZone(t, "America/Denver")
+
+	if _, err := ParseIn("2026-08-28T14:00-15:30", den); err == nil {
+		t.Fatal("ParseIn accepted a range")
+	} else if !strings.Contains(err.Error(), "is a range") {
+		t.Errorf("error %q does not say what the text holds", err)
+	}
+
+	// And the same text through the entry point that promises to handle it.
+	r, err := ParseRangeIn("2026-08-28T14:00-15:30", den)
+	if err != nil {
+		t.Fatalf("ParseRangeIn: %v", err)
+	}
+	if r.End().IsZero() {
+		t.Error("ParseRangeIn dropped the end of the span")
+	}
+}
+
+// TestZoneResolverContract covers the checks the grammar delegates to the host.
+// grammar.peg promises that "text the resolver does not consume is an error
+// against that text", which only holds if the reported length is checked; a
+// resolver is caller-supplied, so these are reachable by any caller.
+func TestZoneResolverContract(t *testing.T) {
+	utc := mustZone(t, "UTC")
+
+	tests := []struct {
+		name   string
+		in     string
+		parser ZoneParser
+		want   string
+	}{
+		{
+			name: "consumes nothing",
+			in:   "2026-08-28 UTC",
+			// A resolver that recognizes the text but reports no length leaves the
+			// zone unbounded, so the value would end in text nothing accounted for.
+			parser: func(string) (Zone, int, error) { return utc, 0, nil },
+			want:   "not recognized",
+		},
+		{
+			name:   "consumes more than it was given",
+			in:     "2026-08-28 UTC",
+			parser: func(s string) (Zone, int, error) { return utc, len(s) + 1, nil },
+			want:   "longer than the text",
+		},
+		{
+			name: "stops in the middle of a character",
+			in:   "2026-08-28 日本",
+			// One byte into a three-byte rune.
+			parser: func(string) (Zone, int, error) { return utc, 1, nil },
+			want:   "splits a character",
+		},
+		{
+			name:   "reports its own failure",
+			in:     "2026-08-28 Nowhere",
+			parser: func(string) (Zone, int, error) { return Zone{}, 0, errNoSuchZone },
+			want:   "no such zone",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := Parse(tc.in, WithZoneParser(tc.parser))
+			if err == nil {
+				t.Fatal("Parse accepted a resolver that broke the contract")
+			}
+			if !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("error %q does not mention %q", err, tc.want)
+			}
+		})
+	}
+}
+
+var errNoSuchZone = errors.New("no such zone")
+
+// TestCoerceMeridiemPrefersANonZeroSpan covers the tie-break when the unmarked
+// half of a range could be read either way: the reading that collapses the span
+// to nothing loses, whichever side of the comparison it turns up on.
+func TestCoerceMeridiemPrefersANonZeroSpan(t *testing.T) {
+	tests := []struct {
+		name       string
+		in         string
+		start, end string
+	}{
+		{
+			// Read as PM the unmarked half would equal the marked one, so it is
+			// read as AM and the span is the morning.
+			name:  "the collapsing reading is the second candidate",
+			in:    "April 11, 2026 | 12:00 - 12:00 PM EST",
+			start: "2026-04-11T00:00 US/Eastern",
+			end:   "2026-04-11T12:00 US/Eastern",
+		},
+		{
+			// Here it is the first candidate that collapses, so the other wins and
+			// the span crosses midnight.
+			name:  "the collapsing reading is the first candidate",
+			in:    "April 11, 2026 | 12:00 - 12:00 AM EST",
+			start: "2026-04-11T12:00 US/Eastern",
+			end:   "2026-04-12T00:00 US/Eastern",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			r, err := ParseRange(tc.in, usOpts()...)
+			if err != nil {
+				t.Fatalf("ParseRange: %v", err)
+			}
+			if got := r.Start().String(); got != tc.start {
+				t.Errorf("start = %q, want %q", got, tc.start)
+			}
+			if got := r.End().String(); got != tc.end {
+				t.Errorf("end = %q, want %q", got, tc.end)
+			}
+		})
+	}
+}
+
+// TestParseRefusalsBeyondTheGrammar covers the checks that run after the parse
+// succeeds, where the text is well-formed and the value it describes is not.
+func TestParseRefusalsBeyondTheGrammar(t *testing.T) {
+	den := mustZone(t, "America/Denver")
+
+	t.Run("ParseIn passes a parse failure through", func(t *testing.T) {
+		if _, err := ParseIn("Fall TBD", den); err == nil {
+			t.Error("ParseIn accepted text the grammar refuses")
+		}
+	})
+
+	// The canonical clock is 24-hour by definition, T being what declares it, so
+	// a meridiem on one is a contradiction rather than a redundancy.
+	t.Run("a T-introduced clock cannot carry a meridiem", func(t *testing.T) {
+		_, err := Parse("2026-08-28T02:00PM", WithZoneParser(abbrevZones))
+		if err == nil {
+			t.Fatal("Parse accepted a meridiem on a T-introduced clock")
+		}
+		if !strings.Contains(err.Error(), "24-hour") {
+			t.Errorf("error %q does not say the clock is already 24-hour", err)
+		}
+	})
+
+	t.Run("a zone with no resolver to read it", func(t *testing.T) {
+		_, err := Parse("2026-08-28 America/Denver", WithZoneParser(nil))
+		if err == nil {
+			t.Fatal("Parse read a zone with no resolver configured")
+		}
+		if !strings.Contains(err.Error(), "no zone parser") {
+			t.Errorf("error %q does not say a resolver is missing", err)
+		}
+	})
+
+	// The two-endpoint form is what Range.String writes when the ends share no
+	// date or zone. Each end is a whole specification and is checked as one.
+	t.Run("the second endpoint is checked too", func(t *testing.T) {
+		_, err := ParseRange("2026-08-28 EST - 2026-13-01 EST", usOpts()...)
+		if err == nil {
+			t.Fatal("ParseRange accepted a second endpoint with month 13")
+		}
+		if !strings.Contains(err.Error(), "month 13") {
+			t.Errorf("error %q does not name the bad month", err)
+		}
+	})
+
+	t.Run("neither endpoint may itself be a range", func(t *testing.T) {
+		in := "2026-08-28T14:00-15:00 EST - 2026-08-29T14:00-15:00 EST"
+		_, err := ParseRange(in, usOpts()...)
+		if err == nil {
+			t.Fatal("ParseRange accepted a range whose ends are themselves ranges")
+		}
+		if !strings.Contains(err.Error(), "ends are ranges") {
+			t.Errorf("error %q does not say why", err)
+		}
+	})
+}
+
+// TestParseDocExamples pins every form the Parse doc comment lists, so the
+// summary there cannot drift from what the grammar accepts.
+func TestParseDocExamples(t *testing.T) {
+	single := []struct {
+		in   string
+		opts []Option
+		want string
+	}{
+		{in: "2026-08-28", want: "2026-08-28"},
+		{in: "2026-08", want: "2026-08"},
+		{in: "August 15, 2026", want: "2026-08-15"},
+		{in: "4/23/2025", opts: []Option{WithDateOrder(MonthFirst)}, want: "2025-04-23"},
+		{in: "2026-08-28T14:00 America/Denver", want: "2026-08-28T14:00 America/Denver"},
+		{in: "T14:00", want: "T14:00"},
+		{in: "2026-XX-28", want: "2026-XX-28"},
+		{in: "October TBD, 2026", want: "2026-10"},
+		{in: "TBD", want: "TBD"},
+		{in: "2026-08-28 EST", opts: []Option{WithZoneParser(abbrevZones)}, want: "2026-08-28 US/Eastern"},
+	}
+	for _, tc := range single {
+		t.Run(tc.in, func(t *testing.T) {
+			got, err := Parse(tc.in, tc.opts...)
+			if err != nil {
+				t.Fatalf("Parse(%q): %v", tc.in, err)
+			}
+			if got.String() != tc.want {
+				t.Errorf("Parse(%q) = %q, want %q", tc.in, got, tc.want)
+			}
+		})
+	}
+
+	spans := []struct {
+		in         string
+		opts       []Option
+		start, end string
+	}{
+		{in: "August 15, 2026 | 2-4PM", start: "2026-08-15T14", end: "2026-08-15T16"},
+		{in: "2:00PM - 3:30PM", start: "T14:00", end: "T15:30"},
+	}
+	for _, tc := range spans {
+		t.Run(tc.in, func(t *testing.T) {
+			got, err := ParseRange(tc.in, tc.opts...)
+			if err != nil {
+				t.Fatalf("ParseRange(%q): %v", tc.in, err)
+			}
+			if got.Start().String() != tc.start || got.End().String() != tc.end {
+				t.Errorf("ParseRange(%q) = %q .. %q, want %q .. %q",
+					tc.in, got.Start(), got.End(), tc.start, tc.end)
+			}
+		})
+	}
+}
+
 // TestParseRejects covers the shapes the grammar refuses, each for a stated
 // reason rather than by accident.
 func TestParseRejects(t *testing.T) {
@@ -188,7 +421,7 @@ func TestParseRejects(t *testing.T) {
 			name: "slash dates need an explicit order",
 			in:   "10/3/2024",
 			opts: []Option{WithZoneParser(abbrevZones)},
-			want: "WithDateOrder",
+			want: "which of its leading fields is the month",
 		},
 		{
 			// Hours are at most two digits. Asserting only that an error occurs
@@ -630,8 +863,8 @@ func TestParseVsParseRange(t *testing.T) {
 		if err == nil {
 			t.Fatalf("Parse accepted a range")
 		}
-		if !strings.Contains(err.Error(), "ParseRange") {
-			t.Errorf("error %q does not point at ParseRange", err)
+		if !strings.Contains(err.Error(), "is a range") {
+			t.Errorf("error %q does not say what the text holds", err)
 		}
 	})
 

@@ -253,6 +253,13 @@ d.Has(datetime.FieldsDate)          // year, month and day all known?
 d.Missing(datetime.FieldsAll)       // what is not known
 ```
 
+`Weekday` reads the same way and needs only the date — no zone, no clock, since
+every zone agrees which day of the week a calendar date is:
+
+```go
+if wd, ok := d.Weekday(); ok { ... }   // time.Weekday
+```
+
 `Only` narrows and `With` merges:
 
 ```go
@@ -284,21 +291,33 @@ compared. Ordering is unaffected — see `Compare` above.
 
 ## Arithmetic
 
-One component per call, moving civil fields rather than instants:
+One component per call, and the operations change footing at the day:
 
 ```go
-d, err := start.AddDays(14)     // and AddYears, AddMonths, AddHours,
-                                // AddMinutes, AddSeconds, AddNanoseconds
+d, err := start.AddDays(14)      // AddYears, AddMonths, AddDays move the calendar
+d, err := start.AddHours(2)      // AddHours and finer move through time
 ```
 
-Fourteen days after March 1 is March 15 whether or not a transition falls between
-them. Going through instants and adding 14×24h gets that wrong twice a year.
+**Days and up move the calendar.** Fourteen days after March 1 is March 15
+whether or not a transition falls between them, and one day after noon is noon.
+Going through instants and adding 14×24h gets both wrong twice a year.
+
+**Hours and down move through time.** Adding an hour adds an hour, so across a
+spring-forward in `America/Denver`:
+
+```go
+noon.AddDays(1)      // 2025-03-09T12:00 — one day, 23 hours of it
+noon.AddHours(24)    // 2025-03-09T13:00 — 24 hours, and the calendar has moved on
+```
+
+The line falls where a unit stops being a fixed quantity of time: an hour is one,
+a day is not. It's the same line `Range` draws between its calendar accessors and
+`Elapsed`, and the same one `java.time` draws between `plusDays` and `plusHours`.
 
 Each operation requires the component it moves and every coarser one, so that a
 carry always has somewhere to go — `AddHours` on a bare `T23:00` would produce a
 day rollover with no day to put it in, and says so instead. A zone is never
-required; where there is one it is not used to compute the fields, only to resolve
-them afterwards.
+required: without one there are no transitions, so both readings coincide.
 
 There is no `EndOfMonth`, because it is two primitives and the library does not
 ship the compositions — the same reason `Compare` has no `After`:
@@ -323,6 +342,120 @@ There is deliberately no multi-field `Add`. Month-then-day and day-then-month gi
 different answers — `2026-01-10` plus 25 days plus a month is March 4, the same
 two in the other order is March 7 — so a single call would have to bury the choice
 in a doc comment instead of leaving it at the call site.
+
+## Measuring a span
+
+A `Range` is two `DateTime`s, so it can say how far apart they are. Three
+questions, three answers, and they are not interchangeable:
+
+```go
+r := datetime.NewRange(from, to)
+
+r.Years()    // whole calendar units, signed  (int, error)
+r.Months()
+r.Days()
+
+r.Parts()    // the decomposition             (RangeParts, error)
+
+r.Elapsed()  // the time that passed          (Duration, error)
+```
+
+**Whole units** count how many of something fit in the span. **`Parts`** breaks it
+down coarsest first, and prints in calendar units. Both are on the calendar.
+**`Elapsed`** is the only one that is not: it reports time, which is a different
+kind of thing — a month is not a quantity of time, and neither, across a
+transition, is a day.
+
+```go
+// 2026-01-01 to 2026-02-15
+r.Days()     // 45
+r.Parts()    // "1mo 14d"
+```
+
+Those two are both right and neither substitutes for the other: January's 31 days
+were spent buying the month, so they cannot appear in both.
+
+### Zones are resolved before anything is subtracted
+
+The ends go on one calendar first — the end is converted into the start's zone —
+so the same instant written two ways has no length between it:
+
+```go
+// 2026-01-01T10:00 US/Mountain and 2026-01-02T04:00 Australia/Sydney
+// are the same moment.
+r.Parts()     // "0ns"
+r.Elapsed()   // 0s
+```
+
+Comparing the wall fields directly would have answered eighteen hours, and would
+have disagreed with the order `Compare` sorts the same two values into.
+
+Two bare dates in different zones have no length at all, and say so. Converting a
+date needs a time of day, which is `InAt`'s whole subject; the library will not
+pick one.
+
+### The calendar against the clock
+
+Once both ends are on one calendar, zones do nothing further to the counting. So
+a span crossing a transition still counts a calendar day, while the time that
+passed is not a day at all:
+
+```go
+// noon to noon in America/Denver
+r.Days()      // 1        either way
+r.Elapsed()   // 23h0m0s  across the March transition
+              // 25h0m0s  across the November one
+```
+
+Both are right. A pay period wants the first — a fortnight has to stay a
+fortnight and keep landing on the same weekday. Hours worked on a timesheet want
+the second; nobody was at their desk for the hour the clocks skipped.
+
+`Elapsed` needs whole instants at both ends, since that is what an instant is.
+The calendar accessors ask far less: two bare dates measure fine.
+
+### Both ends must be known to the same precision
+
+```go
+from, _ := datetime.Parse("2026-01-01T23:00 America/Denver")
+to,   _ := datetime.Parse("2026-01-05 America/Denver")
+datetime.NewRange(from, to).Days()
+// datetime: cannot measure from start 2026-01-01T23:00 America/Denver with
+// minute precision to end 2026-01-05 America/Denver with day precision
+```
+
+`2026-01-05` is a whole day, so that span is three days or four depending on a
+component the value does not carry. Say which reading you meant and it measures:
+
+```go
+datetime.NewRange(from.Only(datetime.FieldsDate|datetime.FieldZone), to).Days()  // 4
+```
+
+### `Duration`
+
+`Elapsed` returns a `datetime.Duration`, not a `time.Duration`, for two reasons. A
+`time.Duration` is an int64 of nanoseconds and so reaches about 292 years, where
+this calendar runs to ten thousand. And its `Hours`, `Minutes` and `Seconds`
+return `float64`, which stops being exact to the nanosecond after about 104 days —
+quietly.
+
+So the accessors return a whole count and the remainder, and nothing is
+approximated:
+
+```go
+h, rem := d.Hours()          // and Minutes, Seconds, Milliseconds, Microseconds
+d.Nanoseconds()              // *big.Int — the one unit that leaves int64
+d.String()                   // "23h0m0s"
+
+fractional := float64(h) + float64(rem)/float64(time.Hour)   // if you want it
+```
+
+The different shape is deliberate twice over: a call written against
+`time.Duration` will not compile against this, so nothing ports across silently
+and returns 1 where it used to return 1.5.
+
+`Duration.String` stops at hours, because a day is not a fixed quantity of time.
+A calendar year prints as `8760h0m0s` there and as `1y` from `Parts`.
 
 ## Parsing
 

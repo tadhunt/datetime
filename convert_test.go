@@ -3,7 +3,6 @@ package datetime
 import (
 	"strings"
 	"testing"
-	"time"
 )
 
 func TestStringCanonicalForms(t *testing.T) {
@@ -66,7 +65,7 @@ func TestIn(t *testing.T) {
 	ktm := mustZone(t, "Asia/Kathmandu")
 
 	t.Run("converts and keeps the same fields", func(t *testing.T) {
-		d, err := Wall(2025, time.April, 23, 23, 0, 0, 0, syd)
+		d, err := Wall(2025, April, 23, 23, 0, 0, 0, syd)
 		if err != nil {
 			t.Fatalf("Wall: %v", err)
 		}
@@ -84,7 +83,7 @@ func TestIn(t *testing.T) {
 	})
 
 	t.Run("refuses a date with no time of day", func(t *testing.T) {
-		d, err := Day(2025, time.April, 23, syd)
+		d, err := Day(2025, April, 23, syd)
 		if err != nil {
 			t.Fatalf("Day: %v", err)
 		}
@@ -92,8 +91,8 @@ func TestIn(t *testing.T) {
 		if err == nil {
 			t.Fatalf("In succeeded for a date with no time of day")
 		}
-		if !strings.Contains(err.Error(), "InAt") {
-			t.Errorf("error %q does not point at InAt", err)
+		if !strings.Contains(err.Error(), "no time of day") {
+			t.Errorf("error %q does not say what the value is missing", err)
 		}
 	})
 
@@ -144,7 +143,7 @@ func TestIn(t *testing.T) {
 	})
 
 	t.Run("same zone is a no-op", func(t *testing.T) {
-		d, err := Day(2025, time.April, 23, den)
+		d, err := Day(2025, April, 23, den)
 		if err != nil {
 			t.Fatalf("Day: %v", err)
 		}
@@ -161,7 +160,7 @@ func TestIn(t *testing.T) {
 	})
 
 	t.Run("a different spelling of the same zone is not the same zone", func(t *testing.T) {
-		d, err := Day(2025, time.April, 23, mustZone(t, "US/Mountain"))
+		d, err := Day(2025, April, 23, mustZone(t, "US/Mountain"))
 		if err != nil {
 			t.Fatalf("Day: %v", err)
 		}
@@ -177,7 +176,7 @@ func TestInAt(t *testing.T) {
 	mtn := mustZone(t, "America/Denver")
 
 	t.Run("the anchor decides the day", func(t *testing.T) {
-		d, err := Day(2025, time.May, 1, syd)
+		d, err := Day(2025, May, 1, syd)
 		if err != nil {
 			t.Fatalf("Day: %v", err)
 		}
@@ -198,13 +197,13 @@ func TestInAt(t *testing.T) {
 		if got, want := late.String(), "2025-05-01 America/Denver"; got != want {
 			t.Errorf("anchor 17:00 gave %q, want %q", got, want)
 		}
-		if em, _ := early.Month(); em != time.April {
+		if em, _ := early.Month(); em != April {
 			t.Errorf("early anchor should land in April, got %v", em)
 		}
 	})
 
 	t.Run("the anchor never appears in the result", func(t *testing.T) {
-		d, err := Day(2025, time.May, 1, syd)
+		d, err := Day(2025, May, 1, syd)
 		if err != nil {
 			t.Fatalf("Day: %v", err)
 		}
@@ -221,7 +220,7 @@ func TestInAt(t *testing.T) {
 	})
 
 	t.Run("refuses a value that already has a time", func(t *testing.T) {
-		d, err := Wall(2025, time.May, 1, 9, 0, 0, 0, syd)
+		d, err := Wall(2025, May, 1, 9, 0, 0, 0, syd)
 		if err != nil {
 			t.Fatalf("Wall: %v", err)
 		}
@@ -229,7 +228,7 @@ func TestInAt(t *testing.T) {
 		if err == nil {
 			t.Fatalf("InAt succeeded for a value that already has a time")
 		}
-		if !strings.Contains(err.Error(), "use In") {
+		if !strings.Contains(err.Error(), "already has a time of day") {
 			t.Errorf("error %q does not point at In", err)
 		}
 	})
@@ -238,7 +237,7 @@ func TestInAt(t *testing.T) {
 		den := mustZone(t, "America/Denver")
 		syd2 := mustZone(t, "Australia/Sydney")
 		// 2025-03-09 02:30 does not exist in Denver.
-		d, err := Day(2025, time.March, 9, den)
+		d, err := Day(2025, March, 9, den)
 		if err != nil {
 			t.Fatalf("Day: %v", err)
 		}
@@ -252,12 +251,67 @@ func TestInAt(t *testing.T) {
 	})
 
 	t.Run("refuses a month-precision value", func(t *testing.T) {
-		d, err := YearMonth(2025, time.October, syd)
+		d, err := YearMonth(2025, October, syd)
 		if err != nil {
 			t.Fatalf("YearMonth: %v", err)
 		}
 		if _, err := d.InAt(mtn, TimeOfDay{Hour: 9}); err == nil {
 			t.Errorf("InAt succeeded for a value with no day")
+		}
+	})
+}
+
+// TestInRefusesAndShortCircuits covers the guards In runs before it converts
+// anything, and the one case where it converts nothing.
+func TestInRefusesAndShortCircuits(t *testing.T) {
+	den := mustZone(t, "America/Denver")
+	syd := mustZone(t, "Australia/Sydney")
+
+	t.Run("names what it needs and does not have", func(t *testing.T) {
+		// A whole clock, but no date and no zone to convert from.
+		clock, err := New(Parts{Hour: ptr(14), Minute: ptr(30)})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		_, err = clock.In(syd)
+		if err == nil {
+			t.Fatal("In succeeded on a value with no date and no zone")
+		}
+		for _, want := range []string{"year", "zone"} {
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("error %q does not name the missing %s", err, want)
+			}
+		}
+	})
+
+	t.Run("converting to the zone it is already in changes nothing", func(t *testing.T) {
+		d, err := Wall(2026, August, 28, 14, 0, 0, 0, den)
+		if err != nil {
+			t.Fatalf("Wall: %v", err)
+		}
+		got, err := d.In(den)
+		if err != nil {
+			t.Fatalf("In: %v", err)
+		}
+		if !got.Equal(d) {
+			t.Errorf("In(same zone) = %s, want %s unchanged", got, d)
+		}
+	})
+
+	// Identity is the name, so two spellings of one tzdata zone are not the same
+	// zone and the short circuit does not apply to them.
+	t.Run("a linked spelling is not the same zone", func(t *testing.T) {
+		mtn := mustZone(t, "US/Mountain")
+		d, err := Wall(2026, August, 28, 14, 0, 0, 0, den)
+		if err != nil {
+			t.Fatalf("Wall: %v", err)
+		}
+		got, err := d.In(mtn)
+		if err != nil {
+			t.Fatalf("In: %v", err)
+		}
+		if z, _ := got.Zone(); z.Name() != "US/Mountain" {
+			t.Errorf("Zone() = %s, want the spelling that was asked for", z)
 		}
 	})
 }
@@ -275,7 +329,7 @@ func TestConvertOffTheEndOfTheRange(t *testing.T) {
 	line := mustZone(t, "Pacific/Kiritimati")
 
 	t.Run("In", func(t *testing.T) {
-		last, err := Wall(9999, time.December, 31, 23, 0, 0, 0, utc)
+		last, err := Wall(9999, December, 31, 23, 0, 0, 0, utc)
 		if err != nil {
 			t.Fatalf("Wall: %v", err)
 		}
@@ -289,7 +343,7 @@ func TestConvertOffTheEndOfTheRange(t *testing.T) {
 	})
 
 	t.Run("InAt", func(t *testing.T) {
-		last, err := Day(9999, time.December, 31, utc)
+		last, err := Day(9999, December, 31, utc)
 		if err != nil {
 			t.Fatalf("Day: %v", err)
 		}
@@ -303,7 +357,7 @@ func TestConvertOffTheEndOfTheRange(t *testing.T) {
 	})
 
 	t.Run("a conversion that stays inside the range still works", func(t *testing.T) {
-		d, err := Wall(9999, time.December, 31, 1, 0, 0, 0, utc)
+		d, err := Wall(9999, December, 31, 1, 0, 0, 0, utc)
 		if err != nil {
 			t.Fatalf("Wall: %v", err)
 		}

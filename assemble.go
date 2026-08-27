@@ -1,9 +1,6 @@
 package datetime
 
-import (
-	"fmt"
-	"time"
-)
+import "fmt"
 
 // assemble turns the parsed pieces into a Range: it settles whether the clock is
 // 12- or 24-hour, applies meridiems, attaches the shared date and zone to each
@@ -170,7 +167,8 @@ func coerceMeridiem(times []rawTime, marked, unmarked int) byte {
 func better(a, b int) bool {
 	switch {
 	case a == 0:
-		return b == 0 && a < b
+		// A zero-length span never wins, including against another zero.
+		return false
 	case b == 0:
 		return true
 	}
@@ -246,8 +244,7 @@ func rollAcrossMidnight(src string, hasDate bool, start, end DateTime) (DateTime
 			src, end.Missing(FieldsDate))
 	}
 
-	next := time.Date(end.y, time.Month(end.m), end.d, 0, 0, 0, 0, time.UTC).AddDate(0, 0, 1)
-	end.y, end.m, end.d = next.Year(), int(next.Month()), next.Day()
+	end.y, end.m, end.d = civilFromDays(daysFromCivil(end.y, end.m, end.d) + 1)
 	return end, nil
 }
 

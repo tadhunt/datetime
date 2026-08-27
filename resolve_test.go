@@ -26,7 +26,7 @@ func TestResolve(t *testing.T) {
 		name       string
 		zone       string
 		y          int
-		mo         time.Month
+		mo         Month
 		d, hh, mm  int
 		ss, ns     int
 		wantCount  int
@@ -35,36 +35,36 @@ func TestResolve(t *testing.T) {
 	}{
 		{
 			name: "ordinary", zone: "America/Denver",
-			y: 2025, mo: time.June, d: 15, hh: 12,
+			y: 2025, mo: June, d: 15, hh: 12,
 			wantCount: 1, wantEarlyZ: "2025-06-15T18:00:00Z",
 		},
 		{
 			name: "fall-back fold", zone: "America/Denver",
-			y: 2025, mo: time.November, d: 2, hh: 1, mm: 30,
+			y: 2025, mo: November, d: 2, hh: 1, mm: 30,
 			wantCount: 2, wantEarlyZ: "2025-11-02T07:30:00Z", wantLateZ: "2025-11-02T08:30:00Z",
 		},
 		{
 			name: "spring-forward gap", zone: "America/Denver",
-			y: 2025, mo: time.March, d: 9, hh: 2, mm: 30,
+			y: 2025, mo: March, d: 9, hh: 2, mm: 30,
 			wantCount: 0,
 		},
 		{
 			// Southern hemisphere: the fold is in April and the gap in October,
 			// reversed from the US.
 			name: "southern fold", zone: "Australia/Sydney",
-			y: 2025, mo: time.April, d: 6, hh: 2, mm: 30,
+			y: 2025, mo: April, d: 6, hh: 2, mm: 30,
 			wantCount: 2, wantEarlyZ: "2025-04-05T15:30:00Z", wantLateZ: "2025-04-05T16:30:00Z",
 		},
 		{
 			name: "southern gap", zone: "Australia/Sydney",
-			y: 2025, mo: time.October, d: 5, hh: 2, mm: 30,
+			y: 2025, mo: October, d: 5, hh: 2, mm: 30,
 			wantCount: 0,
 		},
 		{
 			// A 30-minute DST shift, which anything assuming whole hours
 			// mishandles.
 			name: "half-hour shift gap", zone: "Australia/Lord_Howe",
-			y: 2025, mo: time.October, d: 5, hh: 2, mm: 15,
+			y: 2025, mo: October, d: 5, hh: 2, mm: 15,
 			wantCount: 0,
 		},
 		{
@@ -73,19 +73,19 @@ func TestResolve(t *testing.T) {
 			// noon occurred twice, four seconds apart. A fold with no DST
 			// involved and a sub-minute offset difference.
 			name: "1883 standard time adoption", zone: "America/Denver",
-			y: 1883, mo: time.November, d: 18, hh: 12,
+			y: 1883, mo: November, d: 18, hh: 12,
 			wantCount: 2, wantEarlyZ: "1883-11-18T18:59:56Z", wantLateZ: "1883-11-18T19:00:00Z",
 		},
 		{
 			// No transitions at all: the walk must stop on the zero bound
 			// rather than running away.
 			name: "no DST", zone: "America/Phoenix",
-			y: 2025, mo: time.June, d: 15, hh: 12,
+			y: 2025, mo: June, d: 15, hh: 12,
 			wantCount: 1, wantEarlyZ: "2025-06-15T19:00:00Z",
 		},
 		{
 			name: "UTC", zone: "UTC",
-			y: 2025, mo: time.June, d: 15, hh: 12,
+			y: 2025, mo: June, d: 15, hh: 12,
 			wantCount: 1, wantEarlyZ: "2025-06-15T12:00:00Z",
 		},
 	}
@@ -126,7 +126,7 @@ func TestResolve(t *testing.T) {
 // which one it is, is the whole point.
 func TestResolveFoldIsEarlier(t *testing.T) {
 	den := mustLoad(t, "America/Denver")
-	got := resolve(2025, time.November, 2, 1, 30, 0, 0, den)
+	got := resolve(2025, November, 2, 1, 30, 0, 0, den)
 	if len(got) != 2 {
 		t.Fatalf("got %d survivors, want 2", len(got))
 	}

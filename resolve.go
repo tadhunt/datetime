@@ -22,11 +22,11 @@ const resolveWindow = 26 * time.Hour
 // loc is never passed to time.Date, which resolves both transitions itself and
 // documents the result as "not guaranteed". Everything here is derived from
 // tzdata through ZoneBounds. See DESIGN-NOTES.md.
-func resolve(y int, mo time.Month, d, hh, mm, ss, ns int, loc *time.Location) []time.Time {
+func resolve(y int, mo Month, d, hh, mm, ss, ns int, loc *time.Location) []time.Time {
 	// Park the digits in a time.Time. UTC has no transitions, so this cannot be
 	// ambiguous. It is a container, not an answer, and need not be a real moment
 	// in loc.
-	w := time.Date(y, mo, d, hh, mm, ss, ns, time.UTC)
+	w := time.Date(y, time.Month(mo), d, hh, mm, ss, ns, time.UTC)
 
 	var out []time.Time
 	for _, offset := range offsetsNear(w, loc) {
@@ -34,7 +34,7 @@ func resolve(y int, mo time.Month, d, hh, mm, ss, ns int, loc *time.Location) []
 		c := w.Add(-time.Duration(offset) * time.Second)
 
 		// Keep it only if it renders back to the digits we started with.
-		if b := c.In(loc); b.Year() == y && b.Month() == mo && b.Day() == d &&
+		if b := c.In(loc); b.Year() == y && Month(b.Month()) == mo && b.Day() == d &&
 			b.Hour() == hh && b.Minute() == mm &&
 			b.Second() == ss && b.Nanosecond() == ns {
 			out = append(out, c)
