@@ -8,6 +8,10 @@ import "strings"
 // with no year, or an hour with no minute.
 type Fields uint8
 
+// There can be no more than eight fields. A ninth fits neither Fields nor the
+// byte of a SortKey that records which fields a value has, one bit each (see
+// specificity), and widening that byte changes the layout of every key already
+// stored in a database.
 const (
 	FieldYear Fields = 1 << iota
 	FieldMonth
@@ -27,8 +31,9 @@ const (
 )
 
 // fieldNames is ordered coarsest to finest: the order Fields.String lists them
-// in, and the order comparisons walk them in.
-var fieldNames = []struct {
+// in, and the order comparisons walk them in. It is an array so that its length
+// is a constant, which sql.go checks.
+var fieldNames = [...]struct {
 	field Fields
 	name  string
 }{

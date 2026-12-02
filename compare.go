@@ -68,6 +68,8 @@ var offsetReference = time.Unix(0, 0)
 // 22 April, because that is when it happens in UTC.
 //
 // Compare is an ordering, not a claim that one value occurred before another.
+//
+// A database reproduces it by comparing the bytes SortKey returns.
 func (d DateTime) Compare(o DateTime) int {
 	dp, op := d.placeable(), o.placeable()
 
@@ -194,8 +196,7 @@ func compareUnplaceable(d, o DateTime) int {
 	dz, oz := d.fields&FieldZone != 0, o.fields&FieldZone != 0
 	switch {
 	case dz && oz:
-		_, da := offsetReference.In(d.zone.loc).Zone()
-		_, ob := offsetReference.In(o.zone.loc).Zone()
+		da, ob := referenceOffset(d.zone), referenceOffset(o.zone)
 		switch {
 		case da > ob: // a larger offset puts the same wall clock earlier
 			return -1
@@ -209,4 +210,11 @@ func compareUnplaceable(d, o DateTime) int {
 		return 1
 	}
 	return 0
+}
+
+// referenceOffset returns z's UTC offset in seconds at offsetReference, the
+// offset by which yearless values are ordered.
+func referenceOffset(z Zone) int {
+	_, offset := offsetReference.In(z.loc).Zone()
+	return offset
 }

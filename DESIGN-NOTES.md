@@ -762,3 +762,107 @@ wrong — `"day" in obj` cannot drift from rules it does not depend on.
 
 `omitempty` on a pointer omits only nil, so `"second":0` and an absent `second`
 stay different facts.
+
+## Why a database needs two columns
+
+A database cannot sort these by anything it computes for itself. Neither wire
+form sorts as `Compare` does, as text or unpacked into columns:
+`2025-04-23T09:00 Australia/Sydney` precedes `2025-04-23T01:00 America/Denver`,
+and only the zone rules say so. So the ordering is computed in Go and stored, as
+a key whose bytewise order is `Compare`'s.
+
+**The key cannot share a column with the value.** One column holding the key
+followed by the value was the first design, and it sorts correctly. But the value
+has to come back out, so that column must tell apart values `Compare` ties:
+`2025-10 America/Denver` and `2025-10 America/Boise` begin at the same instant
+and carry the same fields. Whatever follows the key orders them, and a bound
+written the same way then lands somewhere inside its group of ties rather than at
+its edge, so `start >= $1` with the Denver value drops the Boise row though
+`Compare` puts it at the bound. `ORDER BY` and keyset pagination survive that,
+comparing rows only with rows; a range filter does not, and it fails only at
+ties, silently. No choice of what follows the key repairs it. A key alone in its
+column ties where `Compare` ties, so every operator against a key is a comparison
+by `Compare`.
+
+The cost is that every writer sets both columns, and nothing in SQL can check
+that it did: `NOT NULL` catches an insert without a key, not an update of the
+value that leaves the old key behind. An ORM's hooks can carry most of it, as
+`gormkey` does for GORM, but only for writes that run hooks.
+
+Binding a `DateTime` where a key belongs at least fails loudly. It is written as
+JSON text, which lands outside every key: compared bytewise its leading `{` is
+above every key's first byte, and SQLite orders all text before all blobs.
+Either way the query is wrong for every row, or refused for its types, rather
+than wrong at ties.
+
+**Bytes, not text.** A text column compares under its collation, which is not
+bytewise in general and changes with the locale and the library version. `bytea`,
+`BLOB` and `BINARY` compare bytewise, which is the order the tests check with
+`bytes.Compare`.
+
+**Fixed width.** Both kinds of key are 16 bytes, the placeable kind padded, so
+the key fits a fixed-width column and no key is a prefix of another.
+
+**`SortKey` is a type, not a `[]byte`.** Only to implement `driver.Valuer`, which
+is how a query builder tells a single value from a list. GORM expands a slice
+argument into a list wherever its placeholder directly follows a parenthesis,
+so that `IN (?)` works, and exempts only Valuers. A `[]byte` cursor in
+`(start_key, id) > (?, ?)` therefore becomes sixteen values and the comparison is
+refused. Returning `[]byte` would be simpler and would break the one query the
+two columns exist for. `TestGORMExpandsAByteSliceCursor`, in `gormkey`, fails
+if GORM stops doing this, at which point the type could go.
+
+**JSON in the value column, not the canonical form.** The canonical form would
+be half the length. But the column has readers besides `Scan`, whatever else
+queries the table and the database's own JSON functions among them, and the case
+for flat fields on the wire is a case about readers: the mask as presence of a
+key is a thing no reader can get wrong.
+
+**The key is derived data.** A key is a function of the value and of the tzdata
+its writer had. Zone rules change, mostly for the future: a country drops
+daylight saving, and every stored value in that zone dated after the change now
+sorts an hour from where `Compare` puts it. Its value is still right and still
+reads back, since nothing reads a key back. The repair for a stale key is to
+compute it again from the value beside it.
+
+**`Compare` is not implemented by the key.** It could be: `bytes.Compare` of two
+keys is `Compare`, and the two would then agree by construction. They would also
+change together, silently, under keys stored in the old order. As two
+implementations held equal by a test, a change to `Compare`'s order fails
+`TestSortKeyIsCompare` until the key is changed to match, and a change to the key
+fails `TestSortKeyLayout`. Either failure is the reminder that stored keys need
+rewriting.
+
+**`gormkey` is a module of its own.** Keeping the key in step through GORM's
+hooks means deciding, as GORM does, which columns each form of update writes,
+and that is too easy to get wrong to leave to every user to copy. So it is a
+package. But a package importing GORM inside this module would put GORM in this
+module's requirements, where every consumer's module graph meets it, pinned
+version and all, whether they use GORM or not. A nested module keeps this one's
+requirements empty. It had to be settled before the first release of `gormkey`:
+once the import path is public, moving the package breaks everyone importing it.
+
+## Why a period's edge is not a value's key
+
+Grouping rows by month means bounding each month by keys, and the obvious bound
+is the key of the month's first moment, or of the month itself. Either misplaces
+rows. `Compare` breaks a tie between values that begin at the same instant by
+the fields they carry, coarser first, so a bound that is a value's key sits
+above every coarser value beginning at its instant. Bounded by the key of
+`2027-12-01T00:00:00.0`, December loses `2027-12` to November. Bounded by the key
+of `2028-01`, January loses `2028` to December, and `2028T05 UTC`, which begins at
+the same instant as New York's January.
+
+Taking the coarsest value that begins at the edge does not escape it, because
+there is not always one coarse enough. A placed value always has a year, and the
+coarsest key at an instant belongs to the value with a year and a zone and
+nothing else, which begins only where some zone's year does. The bound has to be
+a key no value has: the instant, with no fields at all. `EdgeKey` is that key,
+which sorts below every value at its instant and above everything earlier.
+
+What it buckets by is where a value begins on the timeline, which is where
+`Compare` puts it. December in Sydney is in New York's November, as it sorts
+before New York's December, and a year in a monthly view counts once, in its
+January. Extracting a date in SQL instead would bucket by where the value was
+written, or, taken from an instant, by the UTC calendar, and neither is a
+period anyone asked for.

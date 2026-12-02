@@ -3,7 +3,8 @@
 A Go library for managing dates, times and time ranges in which any
 or all components may be unknown.  Supports parsing, comparing,
 converting, and merging and narrowing of fields.
-Emits canonical string and JSON forms which reparse losslessly.
+Emits canonical string and JSON forms which reparse losslessly, and a
+sort key with which a database orders values the way `Compare` does.
 
 | value | means |
 |---|---|
@@ -158,6 +159,19 @@ go get github.com/tadhunt/datetime
 
 No dependencies. The parser is generated at build time from `grammar.peg`, but the
 generated source is committed, so building this package needs nothing but Go.
+
+GORM support is a module of its own, `github.com/tadhunt/datetime/gormkey`, so
+that GORM stays out of this one's requirements. See [Databases](#databases).
+
+Maintainers release through the Makefile, never by tagging by hand. Its
+`CORE_VERSION` and `GORMKEY_VERSION` state the versions each commit is released
+as: to release, change them, run `make tidy`, commit and push, then run `make
+release`. That tags whichever version is not tagged yet, the core before
+`gormkey`. The order matters because `gormkey/go.mod` builds against the core
+beside it through a `replace` that consumers never see. What they get is the
+core version its `require` names, which `make tidy` sets to `CORE_VERSION`.
+Before it tags `gormkey`, `make release` builds and tests it against that
+release, fetched as a consumer would fetch it.
 
 ## Building values
 
@@ -612,6 +626,157 @@ also accepts a bare string in the canonical form.
 
 A `Range` is its two ends, with `end` omitted when the span holds a single time.
 Both ends carry their own date, so a span crossing midnight keeps *both* days.
+
+## Databases
+
+SQL cannot run `Compare`, which needs the zone rules, so a table that sorts or
+filters by a `DateTime` stores two columns: the value, and a sort key worked out
+in Go whose bytewise order is `Compare`'s.
+
+```sql
+CREATE TABLE events (
+    id         bigint PRIMARY KEY,
+    start      jsonb  NOT NULL,   -- d, through Value and Scan
+    start_key  bytea  NOT NULL    -- d.SortKey()
+);
+CREATE INDEX events_start ON events (start_key, id);
+
+SELECT id, start, start_key FROM events
+WHERE (start_key, id) > ($1, $2)   -- start_key and id of the previous page's last row
+ORDER BY start_key, id
+LIMIT 50;
+```
+
+`Value` and `Scan` carry the JSON, so the database's own JSON functions can read
+the value too. `SortKey` returns 16 bytes, and comparing two keys is `Compare`
+exactly, ties included, so every operator on the key column means what `Compare`
+means: `start_key >= $1` with `lo.SortKey()` selects exactly the rows `Compare`
+puts at or after `lo`. Rows that tie are ordered by the `id` after it, as a stable
+sort orders them by input. A nullable column is `sql.Null[DateTime]`.
+
+A key is a `SortKey`, a `[]byte` that implements `driver.Valuer`. That matters to
+query builders that expand a slice argument into a list: GORM does, for `IN (?)`,
+wherever a placeholder directly follows a parenthesis, so a plain `[]byte` cursor
+in `(start_key, id) > (?, ?)` is bound as sixteen values. A key read back into a
+`SortKey` is bound as one. With GORM, a `sql.Null[DateTime]` field also needs
+`gorm:"type:text"` (or `jsonb`), since GORM cannot infer a column type for it and
+settles on an integer.
+
+The key column must compare bytewise: `bytea` in PostgreSQL, `BLOB` in SQLite,
+`BINARY(16)` in MySQL. A text column compares under a collation, which is not
+bytewise in general.
+
+**Every write sets both columns.** The key is derived from the value and cannot
+be computed in SQL, so an update that changes `start` and not `start_key` leaves
+the row sorting where the old value did.
+
+With GORM, `gormkey` carries this through the model's hooks:
+
+```go
+func (e *Event) BeforeCreate(*gorm.DB) error {
+    e.StartKey = e.Start.SortKey()
+    return nil
+}
+
+func (e *Event) BeforeUpdate(tx *gorm.DB) error {
+    return gormkey.Update(tx.Statement, "Start", "StartKey")
+}
+```
+
+`gormkey.Update` works out whether an update writes `Start` — on `Save`,
+`Update`, or `Updates` with a map or a struct, narrowed by any `Select` or `Omit`
+— and if so computes the key from the value written, replacing any key the
+caller passed. It refuses an update whose key it cannot compute or cannot add:
+`Start` written from a `gorm.Expr` or raw JSON, a `Select` or `Omit` that leaves
+`StartKey` out, or an `Updates` with a struct of a type other than the model's,
+to which GORM's `SetColumn` cannot add a field; use the model's type or a map.
+Whatever skips hooks skips it too: `UpdateColumn`, `UpdateColumns`, sessions with
+`SkipHooks`, and raw SQL. It decides which columns an update writes by GORM's
+own rules as of v1.31.0, which its tests pin.
+
+**A key is only as current as the tzdata that wrote it.** `Compare` reads the
+zone rules on every call, while a stored key keeps the rules in force when it was
+written. When a zone's rules change, values already stored in that zone keep
+sorting under the old offsets until their keys are written again. After a tzdata
+update, rewrite each key that differs from what `SortKey` now returns for the
+value beside it. It follows that every process writing a table should run on the
+same tzdata, and that a page cursor should be the key stored in the row rather
+than one recomputed from its value.
+
+**Grouping by period.** To count or total by day, week or month, do not extract
+a date. The JSON holds the date where the value was written, not where the
+period is counted; and a date taken in UTC puts 19:00 on December 31 in New York
+into January. Group by edges instead. Work out in Go where each period begins,
+in the zone whose periods are meant, and take each edge's `EdgeKey`: a period is
+then a half-open interval of keys, and a table of those intervals makes the
+grouping a join.
+
+```go
+// The months of 2027, as New York counts them.
+ny, _ := datetime.LoadZone("America/New_York")
+month, _ := datetime.YearMonth(2027, datetime.January, ny)
+for range 12 {
+    next, _ := month.AddMonths(1)
+    lo, _ := month.EdgeKey()
+    hi, _ := next.EdgeKey()
+    db.Exec(`INSERT INTO buckets (lo, hi, label) VALUES ($1, $2, $3)`, lo, hi, month.String())
+    month = next
+}
+```
+
+```sql
+SELECT b.label, count(e.id)
+FROM buckets b LEFT JOIN events e ON e.start_key >= b.lo AND e.start_key < b.hi
+GROUP BY b.lo, b.label
+ORDER BY b.lo;
+```
+
+The bounds must be edge keys, not the keys of the values that begin each period.
+`Compare` puts a coarser value before a finer one that begins at the same
+instant, so a bound taken from `2027-12-01T00:00:00.0` would leave `2027-12` in
+November, and one taken from `2028-01` would leave `2028` in December. An edge
+sorts below every value that begins at its instant, and no value's key equals
+one.
+
+Each value lands in the period its interval begins in, on the timeline, which is
+where `Compare` places it. December in Sydney begins on November 30 in New York,
+so it counts toward New York's November. A value coarser than the period counts
+once, in the period it begins in: in a monthly view, `2028` counts toward
+January. To leave such values out, filter them on the JSON, where an unknown
+component is an absent key. A value with no year or no zone has no place on the
+timeline, and lands in no period. Daylight saving costs nothing: an edge is the
+instant its period begins, even where the clocks skip that midnight.
+
+**`Range` has no database form of its own.** The database form exists to carry
+`Compare` into SQL, and `Range` has no `Compare` to carry: which end orders a span
+is the caller's choice, as above. A key for a whole span would have to make that
+choice once, for every query the table will ever see, and could serve a filter on
+only one of the two ends. A span written whole as its JSON would be worse: it
+reads back, but `ORDER BY` on it sorts JSON text, which means nothing.
+
+So store a span as its two ends, each a value and a key, and let each query pick
+its end:
+
+```sql
+CREATE TABLE bookings (
+    id         bigint PRIMARY KEY,
+    start      jsonb  NOT NULL,   -- r.Start()
+    start_key  bytea  NOT NULL,
+    ends       jsonb,             -- r.End(); NULL when the span holds a single time
+    ends_key   bytea
+);
+
+SELECT id FROM bookings ORDER BY start_key, id;                    -- by start
+SELECT id FROM bookings WHERE ends_key <= $1 ORDER BY ends_key, id; -- ended by $1, by end
+```
+
+Write a missing end as NULL, through `sql.Null[DateTime]`, and not as
+`Unknown()`. A span's zero end means it has no end, which is why its JSON omits
+`end`. But `Unknown()` is an ordinary value to `Compare`, and its key sorts before
+every other, so `ends_key < $1` would select every span that has no end. NULL
+satisfies no comparison, so those spans drop out of every filter on the end.
+Reading back, `NewRange(start, ends.V)` rebuilds the span: a NULL leaves `ends.V`
+zero, which is what `NewRange` takes for no end.
 
 ## Excel
 

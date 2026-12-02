@@ -3,6 +3,7 @@ package datetime
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 )
 
 // jsonDateTime is the wire form: one optional field per Fields bit, named for its
@@ -79,9 +80,24 @@ func (d *DateTime) UnmarshalJSON(b []byte) error {
 		return nil
 	}
 
+	got, err := fromJSONObject(b)
+	if err != nil {
+		return err
+	}
+	*d = got
+	return nil
+}
+
+// fromJSONObject decodes the object MarshalJSON writes, and only that. The
+// check on the first byte is what refuses null, which json.Unmarshal would
+// otherwise take for an empty object.
+func fromJSONObject(b []byte) (DateTime, error) {
+	if len(b) == 0 || b[0] != '{' {
+		return DateTime{}, fmt.Errorf("datetime: not a JSON object: %.20q", b)
+	}
 	var w jsonDateTime
 	if err := json.Unmarshal(b, &w); err != nil {
-		return err
+		return DateTime{}, err
 	}
 	p := Parts{
 		Year: w.Year, Month: w.Month, Day: w.Day,
@@ -90,16 +106,11 @@ func (d *DateTime) UnmarshalJSON(b []byte) error {
 	if w.Zone != nil {
 		z, err := LoadZone(*w.Zone)
 		if err != nil {
-			return err
+			return DateTime{}, err
 		}
 		p.Zone = z
 	}
-	got, err := New(p)
-	if err != nil {
-		return err
-	}
-	*d = got
-	return nil
+	return New(p)
 }
 
 // jsonRange is the wire form of a span. Each end is an ordinary DateTime object
