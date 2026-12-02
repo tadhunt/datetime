@@ -3,7 +3,7 @@
 # the tag is the version, so these say what the tags should be, and make
 # release makes them so.
 CORE_VERSION    = v0.5.0
-GORMKEY_VERSION = v0.1.0
+GORMKEY_VERSION = v0.2.0
 
 # The core module and gormkey, which is a module of its own so that GORM and
 # SQLite stay out of the core's requirements. ./... does not descend into a

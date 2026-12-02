@@ -1,5 +1,5 @@
-// Package gormkey keeps a datetime.SortKey column in step with the
-// datetime.DateTime column it is the key of, in a GORM model.
+// Package gormkey keeps a datetime.SortKey column in step with the column it is
+// the key of, in a GORM model.
 //
 // A table that sorts or filters by a DateTime stores the value and its key side
 // by side, and every write has to set both, since SQL cannot compute a key. In a
@@ -21,7 +21,12 @@
 //		return gormkey.Update(tx.Statement, "Start", "StartKey")
 //	}
 //
-// A model with several DateTime columns calls Update once for each.
+// A model with several DateTime columns calls Update once for each. A nullable
+// column is a sql.Null[DateTime] beside a sql.Null[SortKey], and Update writes
+// NULL to the key where an update writes NULL to the value.
+//
+// A column of the caller's own type, such as one holding a Range, is kept by
+// UpdateFunc instead, with a key the caller's type computes.
 //
 // It works through hooks, so whatever skips hooks skips it: UpdateColumn,
 // UpdateColumns, a session with SkipHooks, and raw SQL. A writer there sets both
@@ -33,6 +38,7 @@
 package gormkey
 
 import (
+	"database/sql"
 	"fmt"
 	"reflect"
 
@@ -47,9 +53,15 @@ import (
 // itself, so a key the caller passed is replaced rather than trusted. An update
 // that does not write the value is left alone.
 //
+// The value may be written as a DateTime, a sql.Null[DateTime], or a pointer to
+// either. An update that writes NULL to it, as an invalid sql.Null, a nil
+// pointer or nil itself, writes NULL to the key, which is then a
+// sql.Null[SortKey].
+//
 // It refuses the update, by returning an error for the hook to return, where it
-// cannot do that: where the value written is not a DateTime, as with gorm.Expr
-// or raw JSON; where Select or Omit leaves out the key column; and where the
+// cannot do that: where the value written is none of those, as with gorm.Expr
+// or raw JSON; where it is NULL and the key field is a SortKey, which cannot
+// hold NULL; where Select or Omit leaves out the key column; and where the
 // update is a struct of a type other than the model's. GORM's SetColumn writes
 // through the model's field positions, so on another type it panics or sets the
 // wrong field; such an update is written with the model's type or a map
@@ -57,6 +69,34 @@ import (
 //
 // Call it from BeforeUpdate, with the statement the hook is given.
 func Update(stmt *gorm.Statement, value, key string) error {
+	return UpdateFunc(stmt, value, key, datetime.DateTime.SortKey)
+}
+
+// UpdateFunc is Update for a field of the caller's own type T, whose key keyOf
+// computes. A Range has no key, because which end orders a span is the caller's
+// choice. A type holding one makes that choice in a method, and the hook names
+// it:
+//
+//	type Slot struct{ span datetime.Range } // with Value and Scan
+//
+//	func (s Slot) StartKey() datetime.SortKey { return s.span.Start().SortKey() }
+//
+//	func (sh *Shift) BeforeUpdate(tx *gorm.DB) error {
+//		return gormkey.UpdateFunc(tx.Statement, "Slot", "StartKey", Slot.StartKey)
+//	}
+//
+// One field can be the value of several keys, one call each, such as a key for
+// each end. keyOf returns nil for a value that has no key, such as a span with
+// no end, and that key is written as NULL.
+//
+// The value may be written as a T, a sql.Null[T], or a pointer to either, and
+// NULL written any way, nil included, has the key NULL. Otherwise UpdateFunc
+// refuses what Update refuses; Update is UpdateFunc with DateTime.SortKey.
+//
+// T reaches its column through its own Value and Scan methods, as DateTime
+// does. A field with a GORM serializer is refused on every update, since GORM
+// hands the hook the serializer rather than the value it holds.
+func UpdateFunc[T any](stmt *gorm.Statement, value, key string, keyOf func(T) datetime.SortKey) error {
 	if stmt.Schema == nil {
 		return fmt.Errorf("gormkey: the statement has no model")
 	}
@@ -66,23 +106,21 @@ func Update(stmt *gorm.Statement, value, key string) error {
 		return fmt.Errorf("gormkey: %s has no field %s", stmt.Schema.Name, value)
 	case keyField == nil:
 		return fmt.Errorf("gormkey: %s has no field %s", stmt.Schema.Name, key)
+	case valueField.Serializer != nil:
+		return fmt.Errorf("gormkey: %s has a GORM serializer, which hides its value from the hook; give its type Value and Scan methods instead", value)
 	}
 
 	v, ok := updatedValue(stmt, valueField)
 	if !ok {
 		return nil
 	}
-	var d datetime.DateTime
-	switch v := v.(type) {
-	case datetime.DateTime:
-		d = v
-	case *datetime.DateTime:
-		if v == nil {
-			return fmt.Errorf("gormkey: %s is updated to nil", value)
-		}
-		d = *v
-	default:
-		return fmt.Errorf("gormkey: %s is updated from a %T, whose sort key cannot be computed; update it from a DateTime", value, v)
+	k, ok := keyOfWritten(v, keyOf)
+	if !ok {
+		return fmt.Errorf("gormkey: %s is updated from a %T, whose sort key cannot be computed; update it from a %s", value, v, reflect.TypeFor[T]())
+	}
+	nullable := keyField.FieldType == nullSortKey
+	if k == nil && !nullable {
+		return fmt.Errorf("gormkey: %s is updated to a value whose key is NULL, which %s, a %s, cannot hold", value, key, keyField.FieldType)
 	}
 
 	if allowed, _ := selectedForUpdate(stmt, keyField); !allowed {
@@ -97,8 +135,50 @@ func Update(stmt *gorm.Statement, value, key string) error {
 		return fmt.Errorf("gormkey: %s is updated from a %s, to which the key cannot be added; update with a %s or a map",
 			value, t, stmt.Schema.ModelType)
 	}
-	stmt.SetColumn(keyField.Name, d.SortKey())
+	if nullable {
+		n := sql.Null[datetime.SortKey]{V: k, Valid: k != nil}
+		if k == nil {
+			// Empty rather than nil, so that the field is not zero. An update
+			// from a struct leaves out zero fields, and would keep the key this
+			// NULL replaces wherever the value writing NULL is not zero itself:
+			// an invalid sql.Null holding a V, or a span with no end.
+			n.V = datetime.SortKey{}
+		}
+		stmt.SetColumn(keyField.Name, n)
+	} else {
+		stmt.SetColumn(keyField.Name, k)
+	}
 	return nil
+}
+
+var nullSortKey = reflect.TypeFor[sql.Null[datetime.SortKey]]()
+
+// keyOfWritten returns the key of v, a value an update writes: keyOf's key for
+// a T, and nil, for NULL, where v writes NULL. It reports false for a v of any
+// other type.
+func keyOfWritten[T any](v any, keyOf func(T) datetime.SortKey) (datetime.SortKey, bool) {
+	switch v := v.(type) {
+	case nil:
+		return nil, true
+	case T:
+		return keyOf(v), true
+	case *T:
+		if v == nil {
+			return nil, true
+		}
+		return keyOf(*v), true
+	case sql.Null[T]:
+		if !v.Valid {
+			return nil, true
+		}
+		return keyOf(v.V), true
+	case *sql.Null[T]:
+		if v == nil || !v.Valid {
+			return nil, true
+		}
+		return keyOf(v.V), true
+	}
+	return nil, false
 }
 
 // updatedValue returns the value an update writes to field, and whether it

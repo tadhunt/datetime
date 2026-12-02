@@ -345,9 +345,16 @@ func TestGORMUpdatesTheKeyCannotFollow(t *testing.T) {
 		{"Update from raw JSON", func(db *gorm.DB) error {
 			return db.Model(&gormEvent{ID: 1}).Update("start", `{"year":2027,"zone":"America/Denver"}`).Error
 		}, "cannot be computed"},
-		{"Update to nil", func(db *gorm.DB) error {
+		{"Update to a nil pointer", func(db *gorm.DB) error {
+			// NULL, whose key start_key, a SortKey, cannot hold.
 			return db.Model(&gormEvent{ID: 1}).Update("start", (*datetime.DateTime)(nil)).Error
-		}, "nil"},
+		}, "cannot hold"},
+		{"Update to nil", func(db *gorm.DB) error {
+			return db.Model(&gormEvent{ID: 1}).Update("start", nil).Error
+		}, "cannot hold"},
+		{"Update to an invalid sql.Null", func(db *gorm.DB) error {
+			return db.Model(&gormEvent{ID: 1}).Update("start", sql.Null[datetime.DateTime]{}).Error
+		}, "cannot hold"},
 		{"Updates selecting start alone", func(db *gorm.DB) error {
 			return db.Model(&gormEvent{ID: 1}).Select("start").Updates(map[string]any{"start": next}).Error
 		}, "leaves out start_key"},
@@ -429,6 +436,40 @@ func TestGORMUpdateNamesAMissingField(t *testing.T) {
 	err := db.Model(&misnamedEvent{ID: 1}).Update("start", d).Error
 	if err == nil || !strings.Contains(err.Error(), "no field Begin") {
 		t.Errorf("update = %v, want an error naming Begin", err)
+	}
+}
+
+// serializedEvent stores Start through GORM's JSON serializer, which hands a
+// hook the serializer in place of the field's value.
+type serializedEvent struct {
+	ID       int               `gorm:"primaryKey"`
+	Start    datetime.DateTime `gorm:"serializer:json"`
+	StartKey datetime.SortKey
+}
+
+func (e *serializedEvent) BeforeUpdate(tx *gorm.DB) error {
+	return gormkey.Update(tx.Statement, "Start", "StartKey")
+}
+
+// TestGORMUpdateRefusesASerializer checks that a value field with a serializer
+// refuses every update, those it would key through a map included, rather than
+// keying some forms of update and refusing others.
+func TestGORMUpdateRefusesASerializer(t *testing.T) {
+	db := openGORM(t)
+	if err := db.AutoMigrate(&serializedEvent{}); err != nil {
+		t.Fatalf("migrate: %v", err)
+	}
+	d := mustNew(t, datetime.Parts{Year: ptr(2026), Zone: mustZone(t, "America/Denver")})
+	if err := db.Create(&serializedEvent{ID: 1, Start: d, StartKey: d.SortKey()}).Error; err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	for name, update := range map[string]func() error{
+		"Save":   func() error { return db.Save(&serializedEvent{ID: 1, Start: d}).Error },
+		"Update": func() error { return db.Model(&serializedEvent{ID: 1}).Update("start", d).Error },
+	} {
+		if err := update(); err == nil || !strings.Contains(err.Error(), "serializer") {
+			t.Errorf("%s = %v, want an error naming the serializer", name, err)
+		}
 	}
 }
 

@@ -686,8 +686,11 @@ func (e *Event) BeforeUpdate(tx *gorm.DB) error {
 `gormkey.Update` works out whether an update writes `Start` — on `Save`,
 `Update`, or `Updates` with a map or a struct, narrowed by any `Select` or `Omit`
 — and if so computes the key from the value written, replacing any key the
-caller passed. It refuses an update whose key it cannot compute or cannot add:
-`Start` written from a `gorm.Expr` or raw JSON, a `Select` or `Omit` that leaves
+caller passed. A nullable pair, a `sql.Null[DateTime]` beside a
+`sql.Null[SortKey]`, is kept the same way, and NULL written to the value, however
+it is written, writes NULL to the key. It refuses an update whose key it cannot
+compute or cannot add: `Start` written from a `gorm.Expr` or raw JSON, NULL
+written where the key is a plain `SortKey`, a `Select` or `Omit` that leaves
 `StartKey` out, or an `Updates` with a struct of a type other than the model's,
 to which GORM's `SetColumn` cannot add a field; use the model's type or a map.
 Whatever skips hooks skips it too: `UpdateColumn`, `UpdateColumns`, sessions with
@@ -751,8 +754,9 @@ instant its period begins, even where the clocks skip that midnight.
 `Compare` into SQL, and `Range` has no `Compare` to carry: which end orders a span
 is the caller's choice, as above. A key for a whole span would have to make that
 choice once, for every query the table will ever see, and could serve a filter on
-only one of the two ends. A span written whole as its JSON would be worse: it
-reads back, but `ORDER BY` on it sorts JSON text, which means nothing.
+only one of the two ends. A span written whole as its JSON, with no key beside
+it, would be worse: it reads back, but `ORDER BY` on it sorts JSON text, which
+means nothing.
 
 So store a span as its two ends, each a value and a key, and let each query pick
 its end:
@@ -770,13 +774,64 @@ SELECT id FROM bookings ORDER BY start_key, id;                    -- by start
 SELECT id FROM bookings WHERE ends_key <= $1 ORDER BY ends_key, id; -- ended by $1, by end
 ```
 
-Write a missing end as NULL, through `sql.Null[DateTime]`, and not as
-`Unknown()`. A span's zero end means it has no end, which is why its JSON omits
-`end`. But `Unknown()` is an ordinary value to `Compare`, and its key sorts before
-every other, so `ends_key < $1` would select every span that has no end. NULL
-satisfies no comparison, so those spans drop out of every filter on the end.
-Reading back, `NewRange(start, ends.V)` rebuilds the span: a NULL leaves `ends.V`
-zero, which is what `NewRange` takes for no end.
+Write a missing end as NULL, through `sql.Null[DateTime]` and
+`sql.Null[SortKey]`, and not as `Unknown()`. A span's zero end means it has no
+end, which is why its JSON omits `end`. But `Unknown()` is an ordinary value to
+`Compare`, and its key sorts before every other, so `ends_key < $1` would select
+every span that has no end. NULL satisfies no comparison, so those spans drop out
+of every filter on the end. Reading back, `NewRange(start, ends.V)` rebuilds the
+span: a NULL leaves `ends.V` zero, which is what `NewRange` takes for no end.
+
+With GORM, `gormkey.Update` keeps both pairs, NULL included:
+
+```go
+type Booking struct {
+    ID       int
+    Start    datetime.DateTime           `gorm:"not null"`
+    StartKey datetime.SortKey            `gorm:"not null;index"`
+    Ends     sql.Null[datetime.DateTime] `gorm:"type:text"`
+    EndsKey  sql.Null[datetime.SortKey]  `gorm:"index"`
+}
+
+func (b *Booking) BeforeCreate(*gorm.DB) error {
+    b.StartKey = b.Start.SortKey()
+    b.EndsKey = sql.Null[datetime.SortKey]{V: b.Ends.V.SortKey(), Valid: b.Ends.Valid}
+    return nil
+}
+
+func (b *Booking) BeforeUpdate(tx *gorm.DB) error {
+    if err := gormkey.Update(tx.Statement, "Start", "StartKey"); err != nil {
+        return err
+    }
+    return gormkey.Update(tx.Statement, "Ends", "EndsKey")
+}
+```
+
+**A span can also be one column**: a type of your own that holds the `Range`,
+stored whole through `Value` and `Scan` methods that write its JSON, beside a key
+column for each end you query by. The choice of end is then the type's, made in a
+method, and `gormkey.UpdateFunc` calls that method to keep the key in step:
+
+```go
+type Slot struct{ span datetime.Range }   // with Value and Scan
+
+func (s Slot) StartKey() datetime.SortKey { return s.span.Start().SortKey() }
+
+func (sh *Shift) BeforeCreate(*gorm.DB) error {
+    sh.StartKey = sh.Slot.StartKey()
+    return nil
+}
+
+func (sh *Shift) BeforeUpdate(tx *gorm.DB) error {
+    return gormkey.UpdateFunc(tx.Statement, "Slot", "StartKey", Slot.StartKey)
+}
+```
+
+A key for the other end is a second column and a second call. Its method returns
+nil for a span with no end, which writes NULL, into a `sql.Null[SortKey]`. Give
+the type its own `Value` and `Scan` rather than a GORM serializer: GORM hands a
+hook the serializer in place of the value it holds, so `UpdateFunc` refuses such
+a field.
 
 ## Excel
 
